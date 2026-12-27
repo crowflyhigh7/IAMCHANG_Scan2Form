@@ -1733,7 +1733,7 @@
             }
             const colPcts = elem.col_widths_pct || [100];
             const tblWidthMm = elem.table_width_mm || usableMm;
-            const tblTwips = Math.round((tblWidthMm / 25.4) * 1440);
+            const tblTwips = Math.min(usableTwips, Math.round((tblWidthMm / 25.4) * 1440));
             const nCols = Math.max(
               colPcts.length,
               ...(elem.cells || []).map((c) => (c.col || 0) + (c.colspan || 1)),
@@ -1784,6 +1784,9 @@
                     }),
                 );
 
+                let cellTwips = 0;
+                for (let cc = c; cc < c + cs; cc++) cellTwips += (colTwips[cc] || 300);
+
                 const b = tc.borders || {};
                 const vAlignMap = {
                   top: D.VerticalAlign.TOP,
@@ -1794,6 +1797,8 @@
                   new D.TableCell({
                     rowSpan: rs,
                     columnSpan: cs,
+                    width: { size: cellTwips, type: D.WidthType.DXA },
+                    margins: { top: 40, bottom: 40, left: 55, right: 55 },
                     verticalAlign: vAlignMap[tc.v_align] || D.VerticalAlign.CENTER,
                     shading: tc.bg_color_hex ? { fill: tc.bg_color_hex } : undefined,
                     borders: {
@@ -1820,6 +1825,7 @@
             children.push(
               new D.Table({
                 width: { size: tblTwips, type: D.WidthType.DXA },
+                layout: D.TableLayoutType.FIXED,
                 columnWidths: colTwips,
                 rows,
               }),
@@ -1831,8 +1837,9 @@
           properties: {
             page: {
               size: {
-                width: isLand ? 16838 : 11906,
-                height: isLand ? 11906 : 16838,
+                // docx@8 swaps width & height internally when orientation is LANDSCAPE
+                width: 11906,
+                height: 16838,
                 orientation: isLand ? D.PageOrientation.LANDSCAPE : D.PageOrientation.PORTRAIT,
               },
               margin: {

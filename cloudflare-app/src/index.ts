@@ -172,7 +172,8 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
 5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.
 6. **표 바깥 영역(페이지 맨 위 y=0%부터 맨 아래 y=100%까지)을 절대 건너뛰지 마세요!** 첫 번째 표("t_1") 위쪽에 있는 큰 문서 제목, 성명/연락처/이메일/주소/요약 줄, 그리고 표 사이의 소제목(예: 학력, 자격증, 경력 등)을 **빠짐없이 한 줄씩 또는 문단별로** outside_paragraphs에 넣고, 페이지 세로 위치(y_pct, 0~100)와 바로 아래 표의 id(before_table_id)를 정확히 지정하세요.
-7. 표 바깥에 증명사진·로고·도장 등 시각 이미지가 있으면 image_boxes에 정확한 bbox_pct([x1%, y1%, x2%, y2%])와 before_table_id를 함께 출력하세요.`;
+7. 표 바깥에 증명사진·로고·도장 등 시각 이미지가 있으면 image_boxes에 정확한 bbox_pct([x1%, y1%, x2%, y2%])와 before_table_id를 함께 출력하세요.
+8. 각 셀의 세로 좌표(bbox_pct[1]~bbox_pct[3])를 이미지와 대조해 위·아래 행으로 한 칸씩 밀리지 않게 정확히 매칭하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -553,6 +554,7 @@ export default {
 
           const generationConfig: Record<string, unknown> = {
             temperature: 0.1,
+            maxOutputTokens: 16384,
             responseMimeType: "application/json",
           };
           if (candidate.startsWith("gemini-2.5")) {
