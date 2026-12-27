@@ -1,0 +1,10 @@
+# Example Cloudflare Tunnel configuration for scan2form.iamchang.me
+# Copy to %USERPROFILE%\.cloudflared\config.yml (or run scripts\setup_cloudflare_tunnel.ps1)
+
+tunnel: <YOUR-TUNNEL-UUID>
+credentials-file: C:\Users\<YOUR_USER>\.cloudflared\<YOUR-TUNNEL-UUID>.json
+
+ingress:
+  - hostname: scan2form.iamchang.me
+    service: http://127.0.0.1:8000
+  - service: http_status:404

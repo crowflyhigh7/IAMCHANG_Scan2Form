@@ -1,0 +1,19 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Runtime & generated demo outputs
+output_demo/
+data/jobs/
+tests/sample_invoice.png
+tests/sample_invoice.pdf
+
+# Secrets / local tunnel credentials
+.cloudflared/
+*.pem
+*.log
