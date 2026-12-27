@@ -178,12 +178,11 @@
       max-height: 78vh;
       background: #0b1120;
     }
-    .preview-wrap { display: flex; justify-content: center; align-items: flex-start; }
+    .preview-wrap, .sheet-wrap { display: flex; justify-content: center; align-items: flex-start; }
     .preview-wrap img {
-      transform-origin: top center;
-      max-width: 100%;
       border-radius: 4px;
       box-shadow: 0 4px 20px rgba(0,0,0,0.45);
+      display: block;
     }
     .doc-sheet {
       background: #ffffff;
@@ -193,19 +192,20 @@
       box-shadow: 0 4px 20px rgba(0,0,0,0.45);
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      transform-origin: top left;
-      width: 100%;
+      gap: 6px;
+      flex-shrink: 0;
     }
     .editable-para {
       width: 100%;
       border: 1px dashed transparent;
-      padding: 4px 6px;
+      padding: 2px 4px;
       border-radius: 4px;
       font-family: inherit;
-      resize: vertical;
+      resize: none;
+      overflow: hidden;
       background: transparent;
       color: #111827;
+      line-height: 1.35;
     }
     .editable-para:hover, .editable-para:focus { border-color: #38bdf8; background: #f0f9ff; outline: none; }
     table.ir-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
@@ -343,7 +343,9 @@
             <span style="color: var(--muted); font-weight: 400;">수정 즉시 다운로드 반영</span>
           </div>
           <div class="pane-body">
-            <div class="doc-sheet" id="docSheet"></div>
+            <div class="sheet-wrap">
+              <div class="doc-sheet" id="docSheet"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -970,8 +972,35 @@
         opt.textContent = `${idx + 1} / ${pagesIR.length} 페이지`;
         pageSelect.appendChild(opt);
       });
+      const paneBody = previewImg.closest(".pane-body");
+      const availW = paneBody ? Math.max(320, paneBody.clientWidth - 40) : 640;
+      const firstLand = pagesIR[0]?.orientation === "landscape";
+      const baseW = firstLand ? 1123 : 794;
+      zoomPct = Math.max(40, Math.min(100, Math.floor((availW / baseW) * 10) * 10));
       renderPage(0);
       applyZoom();
+    }
+
+    async function cropImageFromDataUrl(dataUrl, bboxPct) {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = dataUrl;
+      });
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      const x1 = Math.max(0, Math.round((bboxPct[0] / 100) * iw));
+      const y1 = Math.max(0, Math.round((bboxPct[1] / 100) * ih));
+      const x2 = Math.min(iw, Math.round((bboxPct[2] / 100) * iw));
+      const y2 = Math.min(ih, Math.round((bboxPct[3] / 100) * ih));
+      const cw = Math.max(10, x2 - x1);
+      const ch = Math.max(10, y2 - y1);
+      const canvas = document.createElement("canvas");
+      canvas.width = cw;
+      canvas.height = ch;
+      canvas.getContext("2d").drawImage(img, x1, y1, cw, ch, 0, 0, cw, ch);
+      return { dataUrl: canvas.toDataURL("image/png"), width: cw, height: ch };
     }
 
     function borderCss(style) {
@@ -983,7 +1012,7 @@
       return "1px solid #1e293b";
     }
 
-    function renderPage(idx) {
+    async function renderPage(idx) {
       currentPageIdx = idx;
       previewImg.src = pageImages[idx];
       docSheet.innerHTML = "";
@@ -992,14 +1021,34 @@
       const isLand = page.orientation === "landscape";
       const pageWmm = isLand ? 297 : 210;
       const pageHmm = isLand ? 210 : 297;
-      const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
-      const sheetW = Math.max(420, docSheet.clientWidth || 680);
-      const pxPerMm = sheetW / pageWmm;
-      docSheet.style.padding = `${Math.round((m.top || 12) * pxPerMm)}px ${Math.round((m.right || 12) * pxPerMm)}px ${Math.round((m.bottom || 12) * pxPerMm)}px ${Math.round((m.left || 12) * pxPerMm)}px`;
-      docSheet.style.minHeight = `${Math.round(pageHmm * pxPerMm)}px`;
+      const baseW = isLand ? 1123 : 794;
+      const baseH = isLand ? 794 : 1123;
+      const pxPerMm = baseW / pageWmm;
 
-      (page.elements || []).forEach((elem) => {
-        if (elem.kind === "paragraph") {
+      previewImg.style.width = `${baseW}px`;
+      previewImg.style.height = "auto";
+      docSheet.style.width = `${baseW}px`;
+      docSheet.style.minHeight = `${baseH}px`;
+
+      const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
+      docSheet.style.padding = `${Math.round((m.top || 12) * pxPerMm)}px ${Math.round((m.right || 12) * pxPerMm)}px ${Math.round((m.bottom || 12) * pxPerMm)}px ${Math.round((m.left || 12) * pxPerMm)}px`;
+
+      for (const elem of (page.elements || [])) {
+        if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
+          const cropped = await cropImageFromDataUrl(pageImages[idx], elem.bbox_pct);
+          elem._croppedDataUrl = cropped.dataUrl;
+          elem._croppedW = cropped.width;
+          elem._croppedH = cropped.height;
+          const wrap = document.createElement("div");
+          wrap.style.textAlign = elem.h_align || "left";
+          const imgEl = document.createElement("img");
+          imgEl.src = cropped.dataUrl;
+          imgEl.style.width = `${Math.round((elem.width_mm || 30) * pxPerMm)}px`;
+          imgEl.style.height = "auto";
+          imgEl.style.borderRadius = "2px";
+          wrap.appendChild(imgEl);
+          docSheet.appendChild(wrap);
+        } else if (elem.kind === "paragraph") {
           const ta = document.createElement("textarea");
           ta.className = "editable-para";
           ta.spellcheck = false;
@@ -1010,8 +1059,13 @@
           ta.style.textDecoration = elem.underline ? "underline" : "none";
           ta.style.textAlign = elem.h_align || "left";
           ta.style.color = `#${elem.color_hex || "111827"}`;
-          ta.addEventListener("input", () => { elem.text = ta.value; });
+          ta.addEventListener("input", () => {
+            elem.text = ta.value;
+            ta.style.height = "auto";
+            ta.style.height = `${ta.scrollHeight}px`;
+          });
           docSheet.appendChild(ta);
+          ta.style.height = `${ta.scrollHeight}px`;
         } else if (elem.kind === "table") {
           const table = document.createElement("table");
           table.className = "ir-table";
@@ -1088,7 +1142,8 @@
           }
           docSheet.appendChild(table);
         }
-      });
+      }
+      applyZoom();
     }
 
     pageSelect.addEventListener("change", () => renderPage(Number(pageSelect.value)));
@@ -1145,8 +1200,22 @@
         }));
 
         let curRow = 1;
-        (page.elements || []).forEach((elem) => {
-          if (elem.kind === "paragraph") {
+        for (const elem of (page.elements || [])) {
+          if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
+            const cropped = elem._croppedDataUrl
+              ? { dataUrl: elem._croppedDataUrl, width: elem._croppedW || 100, height: elem._croppedH || 120 }
+              : await cropImageFromDataUrl(pageImages[pIdx], elem.bbox_pct);
+            const b64 = cropped.dataUrl.split(",")[1];
+            const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+            const wPx = Math.round(((elem.width_mm || 30) / 25.4) * 96);
+            const hPx = Math.round(wPx * (cropped.height / Math.max(1, cropped.width)));
+            children.push(
+              new D.Paragraph({
+                alignment: docxAlign(elem.h_align),
+                children: [new D.ImageRun({ data: bytes, transformation: { width: wPx, height: hPx } })],
+              }),
+            );
+          } else if (elem.kind === "paragraph") {
             if (baseColWidths.length > 1) ws.mergeCells(curRow, 1, curRow, baseColWidths.length);
             const cell = ws.getCell(curRow, 1);
             cell.value = elem.text || "";
@@ -1270,7 +1339,9 @@
 
     document.getElementById("dlDocxBtn").addEventListener("click", async () => {
       const D = window.docx;
-      const sections = pagesIR.map((page) => {
+      const sections = [];
+      for (let pIdx = 0; pIdx < pagesIR.length; pIdx++) {
+        const page = pagesIR[pIdx];
         const isLand = page.orientation === "landscape";
         const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
         const pageWmm = isLand ? 297 : 210;
@@ -1278,8 +1349,22 @@
         const usableTwips = Math.round((usableMm / 25.4) * 1440);
         const children = [];
 
-        (page.elements || []).forEach((elem) => {
-          if (elem.kind === "paragraph") {
+        for (const elem of (page.elements || [])) {
+          if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
+            const cropped = elem._croppedDataUrl
+              ? { dataUrl: elem._croppedDataUrl, width: elem._croppedW || 100, height: elem._croppedH || 120 }
+              : await cropImageFromDataUrl(pageImages[pIdx], elem.bbox_pct);
+            const b64 = cropped.dataUrl.split(",")[1];
+            const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+            const wPx = Math.round(((elem.width_mm || 30) / 25.4) * 96);
+            const hPx = Math.round(wPx * (cropped.height / Math.max(1, cropped.width)));
+            children.push(
+              new D.Paragraph({
+                alignment: docxAlign(elem.h_align),
+                children: [new D.ImageRun({ data: bytes, transformation: { width: wPx, height: hPx } })],
+              }),
+            );
+          } else if (elem.kind === "paragraph") {
             children.push(
               new D.Paragraph({
                 alignment: docxAlign(elem.h_align),
@@ -1399,7 +1484,7 @@
               }),
             );
           }
-        });
+        }
 
         return {
           properties: {
@@ -1414,8 +1499,8 @@
             },
           },
           children,
-        };
-      });
+        });
+      }
 
       const doc = new D.Document({ sections });
       const blob = await D.Packer.toBlob(doc);

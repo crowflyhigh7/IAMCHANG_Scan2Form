@@ -126,12 +126,20 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
     {
       "before_table_id": "t_1" | "t_2" | null,
       "position": "above" | "below",
-      "text": "표 바깥에 있는 제목/소제목/본문",
+      "text": "표 바깥에 있는 제목/인적사항/소제목/본문",
       "font_size_pt": 11,
       "bold": false,
       "underline": false,
       "h_align": "left" | "center" | "right",
       "color_hex": "000000"
+    }
+  ],
+  "image_boxes": [
+    {
+      "before_table_id": "t_1" | null,
+      "kind": "photo" | "logo" | "stamp",
+      "bbox_pct": [10, 12, 26, 30],
+      "h_align": "left" | "center" | "right"
     }
   ],
   "cell_fills": {
@@ -158,7 +166,8 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 3. 큰 문서 제목은 font_size_pt: 20~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
 4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
 5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.
-6. 표 바깥에 있는 문서 제목·상단 인적사항·표 사이 소제목(예: 학력, 자격증, 경력 등)은 outside_paragraphs에 넣고, 해당 문구 바로 아래에 있는 표의 id(예: "t_1", "t_2", "t_3")를 before_table_id에 지정하세요. 모든 표 아래에 있는 문구는 before_table_id: null 로 두세요.`;
+6. **표 바깥 영역(페이지 맨 위 y=0%부터 맨 아래 y=100%까지)을 절대 건너뛰지 마세요!** 첫 번째 표("t_1") 위쪽에 있는 큰 문서 제목, 성명/연락처/이메일/주소/요약 줄, 그리고 표 사이의 소제목(예: 학력, 자격증, 경력 등)을 **빠짐없이 한 줄씩 또는 문단별로** outside_paragraphs에 넣고 바로 아래 표의 id를 before_table_id에 지정하세요.
+7. 표 바깥에 증명사진·로고·도장 등 시각 이미지가 있으면 image_boxes에 정확한 bbox_pct([x1%, y1%, x2%, y2%])와 before_table_id를 함께 출력하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -210,6 +219,12 @@ interface FillGridResult {
     h_align?: "left" | "center" | "right";
     color_hex?: string;
   }>;
+  image_boxes?: Array<{
+    before_table_id?: string | null;
+    kind?: "photo" | "logo" | "stamp";
+    bbox_pct?: [number, number, number, number];
+    h_align?: "left" | "center" | "right";
+  }>;
   cell_fills?: Record<
     string,
     {
@@ -234,10 +249,13 @@ function assembleLockedGridPage(
 ) {
   const elements: unknown[] = [];
   const outside = Array.isArray(fill.outside_paragraphs) ? fill.outside_paragraphs : [];
+  const imageBoxes = Array.isArray(fill.image_boxes) ? fill.image_boxes : [];
   const fills = fill.cell_fills || {};
   const firstTableId = lockedTables[0]?.id;
-  let hasTopParagraphs = false;
+  const pageWmm = fill.orientation === "landscape" ? 297 : 210;
+  let hasTopContent = false;
   let pCounter = 0;
+  let imgCounter = 0;
 
   const pushPara = (p: NonNullable<FillGridResult["outside_paragraphs"]>[number]) => {
     pCounter += 1;
@@ -255,18 +273,42 @@ function assembleLockedGridPage(
     });
   };
 
-  const usedIdx = new Set<number>();
+  const pushImage = (im: NonNullable<FillGridResult["image_boxes"]>[number]) => {
+    if (!Array.isArray(im.bbox_pct) || im.bbox_pct.length !== 4) return;
+    imgCounter += 1;
+    const wPct = Math.max(4, Math.min(80, Number(im.bbox_pct[2]) - Number(im.bbox_pct[0])));
+    elements.push({
+      kind: "image",
+      id: `img_out_${imgCounter}`,
+      image_kind: im.kind || "photo",
+      bbox_pct: im.bbox_pct,
+      width_mm: Number(((wPct / 100) * pageWmm).toFixed(1)),
+      h_align: im.h_align || "left",
+    });
+  };
+
+  const usedParaIdx = new Set<number>();
+  const usedImgIdx = new Set<number>();
   lockedTables.forEach((tbl, tIdx) => {
     let insertedAboveThis = false;
+    imageBoxes.forEach((im, iIdx) => {
+      if (usedImgIdx.has(iIdx)) return;
+      if (im.before_table_id === tbl.id || (!im.before_table_id && tIdx === 0)) {
+        usedImgIdx.add(iIdx);
+        pushImage(im);
+        insertedAboveThis = true;
+        if (tbl.id === firstTableId) hasTopContent = true;
+      }
+    });
     outside.forEach((p, oIdx) => {
-      if (usedIdx.has(oIdx) || !p.text) return;
+      if (usedParaIdx.has(oIdx) || !p.text) return;
       const matchesTarget = p.before_table_id === tbl.id;
       const legacyAboveFirst = !p.before_table_id && tIdx === 0 && p.position === "above";
       if (matchesTarget || legacyAboveFirst) {
-        usedIdx.add(oIdx);
+        usedParaIdx.add(oIdx);
         pushPara(p);
         insertedAboveThis = true;
-        if (tbl.id === firstTableId) hasTopParagraphs = true;
+        if (tbl.id === firstTableId) hasTopContent = true;
       }
     });
 
@@ -293,14 +335,17 @@ function assembleLockedGridPage(
     });
   });
 
+  imageBoxes.forEach((im, iIdx) => {
+    if (!usedImgIdx.has(iIdx)) pushImage(im);
+  });
   outside.forEach((p, oIdx) => {
-    if (!usedIdx.has(oIdx) && p.text) {
+    if (!usedParaIdx.has(oIdx) && p.text) {
       pushPara(p);
     }
   });
 
   const finalMargins = marginsMm ? { ...marginsMm } : { top: 12, right: 12, bottom: 12, left: 12 };
-  if (hasTopParagraphs) {
+  if (hasTopContent) {
     finalMargins.top = 12;
   }
 
