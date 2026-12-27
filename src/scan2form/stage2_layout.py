@@ -286,10 +286,25 @@ def _sort_and_join_lines(lines: list[OCRLine]) -> tuple[str, float]:
     text_rows: list[str] = []
     for row in rows:
         row.sort(key=lambda ln: ln.bbox.x1)
-        text_rows.append(" ".join(ln.text.strip() for ln in row if ln.text.strip()))
+        parts: list[str] = []
+        for idx_ln, ln in enumerate(row):
+            t = ln.text.strip()
+            if not t:
+                continue
+            if parts:
+                gap = ln.bbox.x1 - row[idx_ln - 1].bbox.x2
+                if gap > median_h * 0.8:
+                    n_spaces = min(10, max(2, int(round(gap / max(1.0, median_h * 0.5)))))
+                    parts.append(" " * n_spaces)
+                else:
+                    parts.append(" ")
+            parts.append(t)
+        joined = "".join(parts)
+        if joined:
+            text_rows.append(joined)
 
     mean_conf = float(np.mean([ln.confidence for ln in lines]))
-    return "\n".join(t for t in text_rows if t), round(mean_conf, 4)
+    return "\n".join(text_rows), round(mean_conf, 4)
 
 
 def _group_outside_lines(
@@ -368,6 +383,31 @@ def _group_outside_lines(
     return paragraphs, para_boxes
 
 
+def _has_uncovered_ink(
+    binary_img: np.ndarray,
+    cell_bbox: BBox,
+    assigned_lines: list[OCRLine],
+    inset: int,
+) -> bool:
+    """Return True if a small cell contains significant ink outside its assigned OCR boxes."""
+    h, w = binary_img.shape[:2]
+    cx1 = max(0, int(round(cell_bbox.x1)) + inset)
+    cy1 = max(0, int(round(cell_bbox.y1)) + inset)
+    cx2 = min(w, int(round(cell_bbox.x2)) - inset)
+    cy2 = min(h, int(round(cell_bbox.y2)) - inset)
+    if cx2 <= cx1 + 8 or cy2 <= cy1 + 8:
+        return False
+    mask = (binary_img[cy1:cy2, cx1:cx2] < 128).copy()
+    for ln in assigned_lines:
+        lx1 = max(0, int(round(ln.bbox.x1)) - cx1 - 4)
+        ly1 = max(0, int(round(ln.bbox.y1)) - cy1 - 4)
+        lx2 = min(cx2 - cx1, int(round(ln.bbox.x2)) - cx1 + 4)
+        ly2 = min(cy2 - cy1, int(round(ln.bbox.y2)) - cy1 + 4)
+        if lx2 > lx1 and ly2 > ly1:
+            mask[ly1:ly2, lx1:lx2] = False
+    return int(np.sum(mask)) >= 40
+
+
 def analyze_page_layout(
     page_index: int,
     color_img: np.ndarray,
@@ -428,11 +468,15 @@ def analyze_page_layout(
                 cell.data_type = classify_data_type(text)  # type: ignore[assignment]
                 cell_line_boxes[key] = [ln.bbox for ln in assigned_lines]
 
-            # Cell-crop OCR fallback for missed or low-confidence bordered cells
+            # Cell-crop / direct cell-band OCR fallback for missed, low-confidence, or partially covered cells
+            uncovered = (
+                (cell.bbox.width <= 380 or len(assigned_lines) == 1)
+                and _has_uncovered_ink(binary_img, cell.bbox, assigned_lines, inset)
+            )
             if (
                 ocr_engine is not None
                 and enhanced_gray is not None
-                and (not cell.text or cell.confidence < 0.82)
+                and (not cell.text or cell.confidence < 0.85 or uncovered)
                 and cell.bbox.width >= 24
                 and cell.bbox.height >= 24
             ):
@@ -445,6 +489,26 @@ def analyze_page_layout(
                     ink_pixels = int(np.sum(patch_bin < 128))
                     ink_ratio = ink_pixels / float(patch_bin.size)
                     if ink_pixels >= 20 and 0.004 <= ink_ratio <= 0.65:
+                        band_lines = ocr_engine.recognize_cell_bands(
+                            enhanced_gray,
+                            binary_img,
+                            cell.bbox,
+                            inset=inset,
+                        )
+                        if band_lines:
+                            band_text, band_conf = _sort_and_join_lines(band_lines)
+                            if band_text and (
+                                not cell.text
+                                or uncovered
+                                or band_conf >= cell.confidence + 0.05
+                                or (len(cell.text) <= 2 and len(band_text) >= len(cell.text))
+                            ):
+                                cell.text = band_text
+                                cell.confidence = band_conf
+                                cell.data_type = classify_data_type(band_text)  # type: ignore[assignment]
+                                cell_line_boxes[key] = [ln.bbox for ln in band_lines]
+                                continue
+
                         crop_gray = enhanced_gray[cy1:cy2, cx1:cx2]
                         crop_lines = ocr_engine.recognize_crop(crop_gray)
                         if crop_lines:

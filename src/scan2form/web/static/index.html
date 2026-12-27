@@ -240,6 +240,8 @@
       display: flex;
       flex-direction: column;
       gap: 14px;
+      transform-origin: top left;
+      width: 100%;
     }
     .editable-para {
       width: 100%;
@@ -358,8 +360,12 @@
             <select id="pageSelect"></select>
           </label>
           <button id="zoomOutBtn">-</button>
-          <span id="zoomLabel" style="font-size: 0.85rem; min-width: 48px; text-align: center;">100%</span>
+          <button id="zoomResetBtn" title="100%로 초기화" style="min-width: 56px;">100%</button>
           <button id="zoomInBtn">+</button>
+          <label style="display:flex;align-items:center;gap:5px;font-size:0.85rem;color:var(--text);cursor:pointer;margin-left:4px;">
+            <input type="checkbox" id="syncZoomCheck" checked />
+            좌우 동시 확대/축소
+          </label>
         </div>
         <div class="toolbar-group">
           <button class="primary" id="saveEditsBtn">수정사항 반영 (재생성)</button>
@@ -546,6 +552,7 @@
         if (elem.kind === "paragraph") {
           const ta = document.createElement("textarea");
           ta.className = "editable-para";
+          ta.spellcheck = false;
           ta.rows = Math.max(1, (elem.text.match(/\n/g) || []).length + 1);
           ta.value = elem.text;
           ta.style.fontSize = `${Math.max(11, Math.min(22, elem.font_size_pt * 1.2))}px`;
@@ -604,6 +611,7 @@
               if (cell.rowspan > 1) td.rowSpan = cell.rowspan;
               if (cell.colspan > 1) td.colSpan = cell.colspan;
               td.contentEditable = "true";
+              td.spellcheck = false;
               td.textContent = cell.text || "";
               const st = cell.style || {};
               if (st.bg_color_hex) td.style.backgroundColor = `#${st.bg_color_hex}`;
@@ -642,16 +650,29 @@
 
     pageSelect.addEventListener("change", () => renderPage(Number(pageSelect.value)));
 
+    const syncZoomCheck = document.getElementById("syncZoomCheck");
+    const zoomResetBtn = document.getElementById("zoomResetBtn");
+
+    function applyZoom() {
+      const scale = zoomPct / 100;
+      previewImg.style.transform = `scale(${scale})`;
+      docSheet.style.transform = syncZoomCheck.checked ? `scale(${scale})` : "none";
+      zoomResetBtn.textContent = `${zoomPct}%`;
+    }
+
     document.getElementById("zoomInBtn").addEventListener("click", () => {
       zoomPct = Math.min(200, zoomPct + 20);
-      previewImg.style.transform = `scale(${zoomPct / 100})`;
-      document.getElementById("zoomLabel").textContent = `${zoomPct}%`;
+      applyZoom();
     });
     document.getElementById("zoomOutBtn").addEventListener("click", () => {
       zoomPct = Math.max(60, zoomPct - 20);
-      previewImg.style.transform = `scale(${zoomPct / 100})`;
-      document.getElementById("zoomLabel").textContent = `${zoomPct}%`;
+      applyZoom();
     });
+    zoomResetBtn.addEventListener("click", () => {
+      zoomPct = 100;
+      applyZoom();
+    });
+    syncZoomCheck.addEventListener("change", applyZoom);
 
     document.getElementById("saveEditsBtn").addEventListener("click", async () => {
       if (!currentJobId) return;
