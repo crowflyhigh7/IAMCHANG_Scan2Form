@@ -565,14 +565,18 @@
       const rgba = ctx.getImageData(0, 0, w, h).data;
 
       const gray = new Uint8Array(w * h);
+      const chromaArr = new Uint8Array(w * h);
       for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-        gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+        const rC = rgba[p], gC = rgba[p + 1], bC = rgba[p + 2];
+        gray[i] = Math.round(0.299 * rC + 0.587 * gC + 0.114 * bC);
+        chromaArr[i] = Math.max(rC, gC, bC) - Math.min(rC, gC, bC);
       }
       const threshOffset = sensitivity === "faint" ? 22 : sensitivity === "bold" ? -20 : 0;
       const maxGap = sensitivity === "faint" ? 4 : sensitivity === "bold" ? 1 : 2;
       const thresh = Math.min(234, Math.max(105, computeOtsuThreshold(gray) + 10 + threshOffset));
       const ink = new Uint8Array(w * h);
-      for (let i = 0; i < gray.length; i++) ink[i] = gray[i] < thresh ? 1 : 0;
+      // Exclude high-chroma pixels (color photos, red seals, green stamps) from table ruling lines
+      for (let i = 0; i < gray.length; i++) ink[i] = (gray[i] < thresh && chromaArr[i] <= 35) ? 1 : 0;
 
       const kw = Math.max(30, Math.floor(w / 32));
       const kh = Math.max(18, Math.floor(h / 65));
@@ -747,8 +751,9 @@
         const colorRatio = sTotal ? sColor / sTotal : 0;
         if (inkRatio > 0.14 && transRate > 0.10) return; // 2D barcode / QR pattern
 
-        const rowEdges = cluster1D(reg.group.filter((g) => g.isH).map((g) => g.ref.y), tol);
-        const colTol = Math.max(6, Math.round(rw * 0.009)); // ~1.8mm Column Snapping
+        const rowTol = Math.max(12, Math.round(h * 0.012));
+        const rowEdges = cluster1D(reg.group.filter((g) => g.isH).map((g) => g.ref.y), rowTol);
+        const colTol = Math.max(10, Math.round(rw * 0.011)); // ~2.2mm Column Snapping
         let colEdges = cluster1D(reg.group.filter((g) => !g.isH).map((g) => g.ref.x), colTol);
         if (rowEdges.length < 2) return;
 
