@@ -1,6 +1,25 @@
-# Scan2Form (CPU-Only — Core Pipeline + Web App)
+# Scan2Form
 
-외부 유료 AI API 토큰 없이 **100% 로컬 CPU 환경**에서 스캔 PDF 및 이미지(거래명세서, 인보이스, 신청서 등)를 편집 가능한 `.xlsx` / `.docx` 파일로 복원하는 웹 애플리케이션입니다.
+스캔 PDF 및 이미지(거래명세서, 인보이스, 결근계, 신청서 등)를 실무에서 바로 편집 가능한 `.xlsx` / `.docx` 파일로 복원하는 웹 애플리케이션입니다.
+
+## 1) Cloudflare 24/7 서버리스 버전 (`cloudflare-app/` — 권장)
+- **URL:** `https://scan2form.iamchang.me` (터미널 실행 없이 24시간 동작)
+- **구조:** Cloudflare Workers (TypeScript + Static Assets) + Gemini 2.5 Flash API + 브라우저 내 `ExcelJS` / `docx` 네이티브 생성
+- **특징:**
+  - 줄별 폰트 크기·굵기·밑줄·정렬·여백, 표 병합 구조, `(인)`·체크박스 정밀 복원
+  - 변환 전 출력 형식 선택 (`Excel + Word 모두` / `Excel (.xlsx)만` / `Word (.docx)만`)
+  - 좌우 분할 검수 + **좌우 동시 확대/축소** + 줄 단위 인라인 수정 후 즉시 다운로드
+
+### 서버 API 키 등록 (최초 1회)
+```powershell
+cd cloudflare-app
+npx wrangler secret put GEMINI_API_KEY
+```
+*(또는 웹 화면 우측 상단 `[API 키 설정]`에서 브라우저에만 저장해 바로 사용할 수 있습니다.)*
+
+---
+
+## 2) 로컬 CPU 전용 버전 (`src/scan2form/` — Zero External API)
 
 ## 핵심 특징 (CPU 전용 경량 아키텍처)
 - **Zero External API & No GPU Required:** `RapidOCR (ONNX Runtime CPU)` + `OpenCV` + `PyMuPDF` 기반으로 낮은 메모리에서도 안정적으로 동작합니다.
