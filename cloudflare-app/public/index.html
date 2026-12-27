@@ -571,15 +571,16 @@
         gray[i] = Math.round(0.299 * rC + 0.587 * gC + 0.114 * bC);
         chromaArr[i] = Math.max(rC, gC, bC) - Math.min(rC, gC, bC);
       }
-      const threshOffset = sensitivity === "faint" ? 22 : sensitivity === "bold" ? -20 : 0;
+      const threshOffset = sensitivity === "faint" ? 12 : sensitivity === "bold" ? -35 : 0;
       const maxGap = sensitivity === "faint" ? 4 : sensitivity === "bold" ? 1 : 2;
-      const thresh = Math.min(234, Math.max(105, computeOtsuThreshold(gray) + 10 + threshOffset));
+      const baseThresh = Math.max(220, computeOtsuThreshold(gray) + 32);
+      const thresh = Math.min(242, Math.max(115, baseThresh + threshOffset));
       const ink = new Uint8Array(w * h);
       // Exclude high-chroma pixels (color photos, red seals, green stamps) from table ruling lines
       for (let i = 0; i < gray.length; i++) ink[i] = (gray[i] < thresh && chromaArr[i] <= 35) ? 1 : 0;
 
       const kw = Math.max(30, Math.floor(w / 32));
-      const kh = Math.max(18, Math.floor(h / 65));
+      const kh = Math.max(22, Math.floor(h / 52));
       const hMask = new Uint8Array(w * h);
       const vMask = new Uint8Array(w * h);
       const hSegs = [];
@@ -628,15 +629,21 @@
         }
       }
 
-      // Intersection filter: keep only lines intersecting perpendicular lines
-      const keptH = hSegs.filter((s) => {
+      // Intersection filter: keep only lines intersecting perpendicular lines, plus wide standalone horizontal rules
+      const keptH = [];
+      const loneHRaw = [];
+      hSegs.forEach((s) => {
         const y0 = Math.max(0, s.y - 6), y1 = Math.min(h - 1, s.y + 6);
         const x0 = Math.max(0, s.x1 - 4), x1 = Math.min(w - 1, s.x2 + 4);
-        for (let yy = y0; yy <= y1; yy++) {
+        let touchesV = false;
+        for (let yy = y0; yy <= y1 && !touchesV; yy++) {
           const off = yy * w;
-          for (let xx = x0; xx <= x1; xx++) if (vMask[off + xx]) return true;
+          for (let xx = x0; xx <= x1; xx++) {
+            if (vMask[off + xx]) { touchesV = true; break; }
+          }
         }
-        return false;
+        if (touchesV) keptH.push(s);
+        else if (s.x2 - s.x1 + 1 >= Math.floor(w * 0.55)) loneHRaw.push(s);
       });
       const keptV = vSegs.filter((s) => {
         const x0 = Math.max(0, s.x - 6), x1 = Math.min(w - 1, s.x + 6);
@@ -646,6 +653,16 @@
           for (let xx = x0; xx <= x1; xx++) if (hMask[off + xx]) return true;
         }
         return false;
+      });
+
+      const keptHMask = new Uint8Array(w * h);
+      const keptVMask = new Uint8Array(w * h);
+      keptH.forEach((s) => {
+        const off = s.y * w;
+        for (let xx = s.x1; xx <= s.x2; xx++) keptHMask[off + xx] = 1;
+      });
+      keptV.forEach((s) => {
+        for (let yy = s.y1; yy <= s.y2; yy++) keptVMask[yy * w + s.x] = 1;
       });
 
       if (keptH.length < 2 || keptV.length < 2) {
@@ -686,12 +703,49 @@
           regions.push({ rx1, ry1, rx2, ry2, group });
         }
       }
+
+      // Group standalone wide horizontal rule pairs into open-sided boxes (e.g., 유의사항)
+      const rowTolPre = Math.max(12, Math.round(h * 0.012));
+      const sortedLoneH = [...loneHRaw].sort((a, b) => a.y - b.y);
+      const loneClusters = [];
+      sortedLoneH.forEach((s) => {
+        const last = loneClusters[loneClusters.length - 1];
+        if (last && s.y - last.y <= rowTolPre && Math.abs(s.x1 - last.x1) <= 28 && Math.abs(s.x2 - last.x2) <= 28) {
+          last.y = Math.round((last.y + s.y) / 2);
+          last.x1 = Math.min(last.x1, s.x1);
+          last.x2 = Math.max(last.x2, s.x2);
+        } else {
+          loneClusters.push({ y: s.y, x1: s.x1, x2: s.x2 });
+        }
+      });
+      for (let i = 0; i + 1 < loneClusters.length; i++) {
+        const a = loneClusters[i], b = loneClusters[i + 1];
+        const dy = b.y - a.y;
+        if (Math.abs(a.x1 - b.x1) <= 28 && Math.abs(a.x2 - b.x2) <= 28 && dy >= Math.round(h * 0.025) && dy <= Math.round(h * 0.18)) {
+          const rx1 = Math.min(a.x1, b.x1), rx2 = Math.max(a.x2, b.x2);
+          const overlapsExisting = regions.some((r) => !(b.y < r.ry1 || a.y > r.ry2));
+          if (!overlapsExisting) {
+            for (let xx = rx1; xx <= rx2; xx++) {
+              keptHMask[a.y * w + xx] = 1;
+              keptHMask[b.y * w + xx] = 1;
+            }
+            regions.push({
+              rx1, ry1: a.y, rx2, ry2: b.y,
+              group: [
+                { x1: rx1, y1: a.y, x2: rx2, y2: a.y, isH: true, ref: { y: a.y, x1: rx1, x2: rx2 } },
+                { x1: rx1, y1: b.y, x2: rx2, y2: b.y, isH: true, ref: { y: b.y, x1: rx1, x2: rx2 } },
+              ],
+            });
+            i++;
+          }
+        }
+      }
       regions.sort((a, b) => a.ry1 - b.ry1 || a.rx1 - b.rx1);
 
       const tol = Math.max(6, Math.round(Math.min(w, h) / 220));
       const band = Math.max(5, Math.floor(tol / 2));
 
-      function hasSegInk(mask, x1, y1, x2, y2) {
+      function hasSegInk(mask, x1, y1, x2, y2, minCov = 0.45) {
         const sx1 = Math.max(0, Math.min(x1, x2) - band);
         const sx2 = Math.min(w - 1, Math.max(x1, x2) + band);
         const sy1 = Math.max(0, Math.min(y1, y2) - band);
@@ -705,7 +759,7 @@
               if (mask[yy * w + xx]) { hits++; break; }
             }
           }
-          return hits / total >= 0.45;
+          return hits / total >= minCov;
         }
         let hits = 0;
         const total = sy2 - sy1 + 1;
@@ -715,7 +769,7 @@
             if (mask[off + xx]) { hits++; break; }
           }
         }
-        return hits / total >= 0.45;
+        return hits / total >= minCov;
       }
 
       const orientation = w > h ? "landscape" : "portrait";
@@ -791,13 +845,13 @@
             while (cEnd + 1 < nCols) {
               if (occupied[r][cEnd + 1]) break;
               const bx = colEdges[cEnd + 1];
-              if (hasSegInk(vMask, bx, rowEdges[r] + 5, bx, rowEdges[r + 1] - 5)) break;
+              if (hasSegInk(keptVMask, bx, rowEdges[r] + 5, bx, rowEdges[r + 1] - 5, 0.58)) break;
               cEnd++;
             }
             let rEnd = r;
             while (rEnd + 1 < nRows) {
               const by = rowEdges[rEnd + 1];
-              if (hasSegInk(hMask, colEdges[c] + 5, by, colEdges[cEnd + 1] - 5, by)) break;
+              if (hasSegInk(keptHMask, colEdges[c] + 5, by, colEdges[cEnd + 1] - 5, by, 0.58)) break;
               let collision = false;
               for (let cc = c; cc <= cEnd; cc++) if (occupied[rEnd + 1][cc]) { collision = true; break; }
               if (collision) break;
@@ -809,10 +863,10 @@
 
             const cx1 = colEdges[c], cy1 = rowEdges[r], cx2 = colEdges[cEnd + 1], cy2 = rowEdges[rEnd + 1];
             const borders = {
-              top: hasSegInk(hMask, cx1 + 4, cy1, cx2 - 4, cy1) ? "thin" : "none",
-              bottom: hasSegInk(hMask, cx1 + 4, cy2, cx2 - 4, cy2) ? "thin" : "none",
-              left: hasSegInk(vMask, cx1, cy1 + 4, cx1, cy2 - 4) ? "thin" : "none",
-              right: hasSegInk(vMask, cx2, cy1 + 4, cx2, cy2 - 4) ? "thin" : "none",
+              top: hasSegInk(keptHMask, cx1 + 4, cy1, cx2 - 4, cy1, 0.45) ? "thin" : "none",
+              bottom: hasSegInk(keptHMask, cx1 + 4, cy2, cx2 - 4, cy2, 0.45) ? "thin" : "none",
+              left: hasSegInk(keptVMask, cx1, cy1 + 4, cx1, cy2 - 4, 0.45) ? "thin" : "none",
+              right: hasSegInk(keptVMask, cx2, cy1 + 4, cx2, cy2 - 4, 0.45) ? "thin" : "none",
             };
 
             // Sample cell background color (ignore high-chroma photo/stamp pixels)
@@ -1310,23 +1364,39 @@
               td.style.borderLeft = borderCss(b.left);
               td.style.borderRight = borderCss(b.right);
 
-              const lines = cell.lines && cell.lines.length ? cell.lines : [{ text: "" }];
-              if (!cell.lines || !cell.lines.length) cell.lines = lines;
-              lines.forEach((ln) => {
-                const div = document.createElement("div");
-                div.className = "cell-line";
-                div.contentEditable = "true";
-                div.spellcheck = false;
-                div.textContent = ln.text || "";
-                div.style.fontSize = `${Math.max(8, ln.font_size_pt || 10) * 1.2}px`;
-                div.style.fontWeight = ln.bold ? "700" : "400";
-                div.style.textDecoration = ln.underline ? "underline" : "none";
-                div.style.textAlign = ln.h_align || "left";
-                div.style.color = `#${ln.color_hex || "111827"}`;
-                if (ln.space_before_pt) div.style.marginTop = `${ln.space_before_pt * 1.2}px`;
-                div.addEventListener("input", () => { ln.text = div.textContent || ""; });
-                td.appendChild(div);
-              });
+              if (cell.image && Array.isArray(cell.image.bbox_pct)) {
+                const cropped = cell.image._croppedDataUrl
+                  ? { dataUrl: cell.image._croppedDataUrl, width: cell.image._croppedW || 100, height: cell.image._croppedH || 120 }
+                  : await cropImageFromDataUrl(pageImages[idx], cell.image.bbox_pct);
+                cell.image._croppedDataUrl = cropped.dataUrl;
+                cell.image._croppedW = cropped.width;
+                cell.image._croppedH = cropped.height;
+                const imgEl = document.createElement("img");
+                imgEl.src = cropped.dataUrl;
+                imgEl.style.maxWidth = "96%";
+                imgEl.style.height = "auto";
+                imgEl.style.display = "block";
+                imgEl.style.margin = "0 auto";
+                td.appendChild(imgEl);
+              } else {
+                const lines = cell.lines && cell.lines.length ? cell.lines : [{ text: "" }];
+                if (!cell.lines || !cell.lines.length) cell.lines = lines;
+                lines.forEach((ln) => {
+                  const div = document.createElement("div");
+                  div.className = "cell-line";
+                  div.contentEditable = "true";
+                  div.spellcheck = false;
+                  div.textContent = ln.text || "";
+                  div.style.fontSize = `${Math.max(8, ln.font_size_pt || 10) * 1.2}px`;
+                  div.style.fontWeight = ln.bold ? "700" : "400";
+                  div.style.textDecoration = ln.underline ? "underline" : "none";
+                  div.style.textAlign = ln.h_align || "left";
+                  div.style.color = `#${ln.color_hex || "111827"}`;
+                  if (ln.space_before_pt) div.style.marginTop = `${ln.space_before_pt * 1.2}px`;
+                  div.addEventListener("input", () => { ln.text = div.textContent || ""; });
+                  td.appendChild(div);
+                });
+              }
               tr.appendChild(td);
             }
             table.appendChild(tr);
@@ -1811,27 +1881,49 @@
                   for (let cc = c; cc < c + cs; cc++) occupied.add(`${rr}:${cc}`);
                 }
 
-                const lines = tc.lines && tc.lines.length ? tc.lines : [{ text: "" }];
-                const paras = lines.map(
-                  (ln) =>
-                    new D.Paragraph({
-                      alignment: docxAlign(ln.h_align),
-                      spacing: { before: Math.round((ln.space_before_pt || 0) * 20), after: 20 },
-                      children: [
-                        new D.TextRun({
-                          text: ln.text || "",
-                          font: { name: "맑은 고딕", eastAsia: "맑은 고딕" },
-                          size: Math.round((ln.font_size_pt || 10) * 2),
-                          bold: Boolean(ln.bold),
-                          underline: ln.underline ? {} : undefined,
-                          color: ln.color_hex || "000000",
-                        }),
-                      ],
-                    }),
-                );
-
                 let cellTwips = 0;
                 for (let cc = c; cc < c + cs; cc++) cellTwips += (colTwips[cc] || 300);
+                let rowSpanHeightMm = 0;
+                for (let rr = r; rr < r + rs; rr++) rowSpanHeightMm += (rowHeights[rr] || 10);
+
+                let cellChildren;
+                if (tc.image && Array.isArray(tc.image.bbox_pct)) {
+                  const cropped = tc.image._croppedDataUrl
+                    ? { dataUrl: tc.image._croppedDataUrl, width: tc.image._croppedW || 100, height: tc.image._croppedH || 120 }
+                    : await cropImageFromDataUrl(pageImages[pIdx], tc.image.bbox_pct);
+                  const b64 = cropped.dataUrl.split(",")[1];
+                  const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+                  const maxWpx = Math.max(24, Math.round((cellTwips / 1440) * 96) - 8);
+                  const maxHpx = Math.max(24, Math.round(((rowSpanHeightMm * vScale) / 25.4) * 96) - 6);
+                  const ratio = Math.min(maxWpx / Math.max(1, cropped.width), maxHpx / Math.max(1, cropped.height));
+                  const wPx = Math.max(16, Math.round(cropped.width * ratio));
+                  const hPx = Math.max(16, Math.round(cropped.height * ratio));
+                  cellChildren = [
+                    new D.Paragraph({
+                      alignment: D.AlignmentType.CENTER,
+                      children: [new D.ImageRun({ data: bytes, transformation: { width: wPx, height: hPx } })],
+                    }),
+                  ];
+                } else {
+                  const lines = tc.lines && tc.lines.length ? tc.lines : [{ text: "" }];
+                  cellChildren = lines.map(
+                    (ln) =>
+                      new D.Paragraph({
+                        alignment: docxAlign(ln.h_align),
+                        spacing: { before: Math.round((ln.space_before_pt || 0) * 20), after: 20 },
+                        children: [
+                          new D.TextRun({
+                            text: ln.text || "",
+                            font: { name: "맑은 고딕", eastAsia: "맑은 고딕" },
+                            size: Math.round((ln.font_size_pt || 10) * 2),
+                            bold: Boolean(ln.bold),
+                            underline: ln.underline ? {} : undefined,
+                            color: ln.color_hex || "000000",
+                          }),
+                        ],
+                      }),
+                  );
+                }
 
                 const b = tc.borders || {};
                 const vAlignMap = {
@@ -1858,7 +1950,7 @@
                       left: docxBorder(b.left),
                       right: docxBorder(b.right),
                     },
-                    children: paras,
+                    children: cellChildren,
                   }),
                 );
               }

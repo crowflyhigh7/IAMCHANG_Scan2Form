@@ -173,7 +173,8 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.
 6. **표 바깥 영역(페이지 맨 위 y=0%부터 맨 아래 y=100%까지)을 절대 건너뛰지 마세요!** 첫 번째 표("t_1") 위쪽에 있는 큰 문서 제목, 성명/연락처/이메일/주소/요약 줄, 그리고 표 사이의 소제목(예: 학력, 자격증, 경력 등)을 **빠짐없이 한 줄씩 또는 문단별로** outside_paragraphs에 넣고, 페이지 세로 위치(y_pct, 0~100)와 바로 아래 표의 id(before_table_id)를 정확히 지정하세요.
 7. 표 바깥에 증명사진·로고·도장 등 시각 이미지가 있으면 image_boxes에 정확한 bbox_pct([x1%, y1%, x2%, y2%])와 before_table_id를 함께 출력하세요.
-8. 각 셀의 세로 좌표(bbox_pct[1]~bbox_pct[3])를 이미지와 대조해 위·아래 행으로 한 칸씩 밀리지 않게 정확히 매칭하세요.`;
+8. 각 셀의 세로 좌표(bbox_pct[1]~bbox_pct[3])를 이미지와 대조해 위·아래 행으로 한 칸씩 밀리지 않게 정확히 매칭하세요.
+9. 다단 헤더(예: 상위 분류 행 + 하위 세부 열 행 + 빈 데이터 행)는 반드시 각 셀의 bbox_pct([x1%, y1%, x2%, y2%])를 기준으로 정확히 채워 하위 헤더가 아래 빈 데이터 행이나 옆 좁은 열로 밀리지 않게 하세요. 또한 증명사진이 표 셀 내부에 있더라도 정확한 bbox_pct로 image_boxes에 함께 출력하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -353,6 +354,34 @@ function assembleLockedGridPage(
 
   const usedParaIdx = new Set<number>();
   const usedImgIdx = new Set<number>();
+  const cellImageMap = new Map<string, { bbox_pct: [number, number, number, number]; width_mm: number }>();
+
+  imageBoxes.forEach((im, iIdx) => {
+    if (!Array.isArray(im.bbox_pct) || im.bbox_pct.length !== 4) return;
+    const cx = (Number(im.bbox_pct[0]) + Number(im.bbox_pct[2])) * 0.5;
+    const cy = (Number(im.bbox_pct[1]) + Number(im.bbox_pct[3])) * 0.5;
+    for (const tbl of lockedTables) {
+      let matchedCell = false;
+      for (const c of tbl.cells) {
+        if (!Array.isArray(c.bbox_pct) || c.bbox_pct.length !== 4) continue;
+        const [bx1, by1, bx2, by2] = c.bbox_pct.map(Number);
+        if (bx2 - bx1 < 4 || by2 - by1 < 4) continue;
+        if (cx < bx1 - 1.5 || cx > bx2 + 1.5 || cy < by1 - 1.5 || cy > by2 + 1.5) continue;
+        const existingLines = fills[c.key]?.lines || [];
+        const isEmptyText = existingLines.every((ln) => !ln.text || !ln.text.trim());
+        if (!isEmptyText || cellImageMap.has(c.key)) continue;
+        cellImageMap.set(c.key, {
+          bbox_pct: im.bbox_pct,
+          width_mm: Math.max(10, Math.round(((Number(im.bbox_pct[2]) - Number(im.bbox_pct[0])) / 100) * pageWmm)),
+        });
+        usedImgIdx.add(iIdx);
+        matchedCell = true;
+        break;
+      }
+      if (matchedCell) break;
+    }
+  });
+
   lockedTables.forEach((tbl, tIdx) => {
     const slotImages: ImageBoxInput[] = [];
     const slotParas: OutsideParaInput[] = [];
@@ -402,6 +431,7 @@ function assembleLockedGridPage(
           v_align: cf.v_align || "center",
           borders: c.borders,
           lines: Array.isArray(cf.lines) ? cf.lines : [],
+          ...(cellImageMap.has(c.key) ? { image: cellImageMap.get(c.key) } : {}),
         };
       }),
     });
