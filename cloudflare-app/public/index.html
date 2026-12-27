@@ -574,8 +574,8 @@
       const ink = new Uint8Array(w * h);
       for (let i = 0; i < gray.length; i++) ink[i] = gray[i] < thresh ? 1 : 0;
 
-      const kw = Math.max(36, Math.floor(w / 25));
-      const kh = Math.max(36, Math.floor(h / 42));
+      const kw = Math.max(30, Math.floor(w / 32));
+      const kh = Math.max(18, Math.floor(h / 65));
       const hMask = new Uint8Array(w * h);
       const vMask = new Uint8Array(w * h);
       const hSegs = [];
@@ -745,10 +745,10 @@
         const inkRatio = sTotal ? sInk / sTotal : 0;
         const transRate = sTotal ? sTrans / sTotal : 0;
         const colorRatio = sTotal ? sColor / sTotal : 0;
-        if (inkRatio > 0.24 && transRate > 0.13) return; // 2D barcode / QR pattern
+        if (inkRatio > 0.14 && transRate > 0.10) return; // 2D barcode / QR pattern
 
         const rowEdges = cluster1D(reg.group.filter((g) => g.isH).map((g) => g.ref.y), tol);
-        const colTol = Math.max(tol, Math.round(rw * 0.014)); // ~2.5mm Column Snapping
+        const colTol = Math.max(6, Math.round(rw * 0.009)); // ~1.8mm Column Snapping
         let colEdges = cluster1D(reg.group.filter((g) => !g.isH).map((g) => g.ref.x), colTol);
         if (rowEdges.length < 2) return;
 
@@ -975,6 +975,7 @@
               mimeType,
               pageIndex: i,
               mode: lockedTables.length ? "fill_grid" : "ai_only",
+              orientation: pagesIR[i]?.orientation,
               excludeSecurityMeta: excludeMetaCheck.checked,
               margins_mm: pagesIR[i]?.margins_mm,
               lockedTables: lockedTables.length ? lockedTables : undefined,
@@ -1668,6 +1669,14 @@
               new D.Table({
                 width: { size: usableTwips, type: D.WidthType.DXA },
                 columnWidths: isRight ? [textTwips, imgTwips] : [imgTwips, textTwips],
+                borders: {
+                  top: docxBorder("none"),
+                  bottom: docxBorder("none"),
+                  left: docxBorder("none"),
+                  right: docxBorder("none"),
+                  insideHorizontal: docxBorder("none"),
+                  insideVertical: docxBorder("none"),
+                },
                 rows: [new D.TableRow({ children: isRight ? [textCell, imgCell] : [imgCell, textCell] })],
               }),
             );
@@ -1686,25 +1695,33 @@
               }),
             );
           } else if (elem.kind === "paragraph") {
-            children.push(
-              new D.Paragraph({
-                alignment: docxAlign(elem.h_align),
-                spacing: { before: (elem.space_before_pt || 0) * 20, after: (elem.space_after_pt || 4) * 20 },
-                border: elem.border_bottom_hex
-                  ? { bottom: { style: D.BorderStyle.SINGLE, size: 6, color: elem.border_bottom_hex } }
-                  : undefined,
-                children: [
-                  new D.TextRun({
-                    text: elem.text || "",
-                    font: { name: "맑은 고딕", eastAsia: "맑은 고딕" },
-                    size: Math.round((elem.font_size_pt || 11) * 2),
-                    bold: Boolean(elem.bold),
-                    underline: elem.underline ? {} : undefined,
-                    color: elem.color_hex || "000000",
-                  }),
-                ],
-              }),
-            );
+            const paraLines = String(elem.text || "").split("\n");
+            paraLines.forEach((lineTxt, lIdx) => {
+              const isLast = lIdx === paraLines.length - 1;
+              children.push(
+                new D.Paragraph({
+                  alignment: docxAlign(elem.h_align),
+                  spacing: {
+                    before: lIdx === 0 ? (elem.space_before_pt || 0) * 20 : 20,
+                    after: isLast ? (elem.space_after_pt || 4) * 20 : 20,
+                  },
+                  border:
+                    isLast && elem.border_bottom_hex
+                      ? { bottom: { style: D.BorderStyle.SINGLE, size: 6, color: elem.border_bottom_hex } }
+                      : undefined,
+                  children: [
+                    new D.TextRun({
+                      text: lineTxt,
+                      font: { name: "맑은 고딕", eastAsia: "맑은 고딕" },
+                      size: Math.round((elem.font_size_pt || 11) * 2),
+                      bold: Boolean(elem.bold),
+                      underline: elem.underline ? {} : undefined,
+                      color: elem.color_hex || "000000",
+                    }),
+                  ],
+                }),
+              );
+            });
           } else if (elem.kind === "table") {
             if (elem.space_before_mm > 4) {
               children.push(
@@ -1813,7 +1830,11 @@
         sections.push({
           properties: {
             page: {
-              size: { orientation: isLand ? D.PageOrientation.LANDSCAPE : D.PageOrientation.PORTRAIT },
+              size: {
+                width: isLand ? 16838 : 11906,
+                height: isLand ? 11906 : 16838,
+                orientation: isLand ? D.PageOrientation.LANDSCAPE : D.PageOrientation.PORTRAIT,
+              },
               margin: {
                 top: Math.round(((m.top || 12) / 25.4) * 1440),
                 right: Math.round(((m.right || 12) / 25.4) * 1440),

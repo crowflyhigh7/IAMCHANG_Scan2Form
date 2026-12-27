@@ -43,6 +43,7 @@ interface AnalyzeRequestBody {
   mimeType?: string;
   pageIndex?: number;
   mode?: "ai_only" | "fill_grid";
+  orientation?: "portrait" | "landscape";
   excludeSecurityMeta?: boolean;
   margins_mm?: MarginsInput;
   lockedTables?: LockedTableInput[];
@@ -256,13 +257,15 @@ function assembleLockedGridPage(
   lockedTables: LockedTableInput[],
   fill: FillGridResult,
   marginsMm?: MarginsInput,
+  lockedOrientation?: "portrait" | "landscape",
 ) {
   const elements: unknown[] = [];
   const outside = Array.isArray(fill.outside_paragraphs) ? fill.outside_paragraphs : [];
   const imageBoxes = Array.isArray(fill.image_boxes) ? fill.image_boxes : [];
   const fills = fill.cell_fills || {};
   const firstTableId = lockedTables[0]?.id;
-  const pageWmm = fill.orientation === "landscape" ? 297 : 210;
+  const resolvedOrientation = lockedOrientation || (fill.orientation === "landscape" ? "landscape" : "portrait");
+  const pageWmm = resolvedOrientation === "landscape" ? 297 : 210;
   let hasTopContent = false;
   let pCounter = 0;
   let imgCounter = 0;
@@ -406,7 +409,7 @@ function assembleLockedGridPage(
   }
 
   return {
-    orientation: fill.orientation === "landscape" ? "landscape" : "portrait",
+    orientation: resolvedOrientation,
     margins_mm: finalMargins,
     elements,
   };
@@ -632,7 +635,7 @@ export default {
 
         const rawJson = JSON.parse(stripMarkdownFences(rawText));
         const parsed = isFillGrid
-          ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult, body.margins_mm)
+          ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult, body.margins_mm, body.orientation)
           : normalizePageIR(rawJson);
         logEvent("info", "analyze_success", {
           model: usedModel,
