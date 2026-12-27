@@ -23,6 +23,9 @@ interface LockedCellInput {
 interface LockedTableInput {
   id: string;
   table_width_mm?: number;
+  space_before_mm?: number;
+  y_start_pct?: number;
+  y_end_pct?: number;
   col_widths_pct: number[];
   row_heights_mm: number[];
   cells: LockedCellInput[];
@@ -121,8 +124,9 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
   "orientation": "portrait" | "landscape",
   "outside_paragraphs": [
     {
+      "before_table_id": "t_1" | "t_2" | null,
       "position": "above" | "below",
-      "text": "표 바깥에 있는 제목/문구",
+      "text": "표 바깥에 있는 제목/소제목/본문",
       "font_size_pt": 11,
       "bold": false,
       "underline": false,
@@ -153,7 +157,8 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 2. 특히 작은 1~3글자 한글 라벨(항목명, 결재 직책 등)도 절대 누락하지 마세요. 실제로 비어 있는 입력칸은 lines: [] 로 두세요.
 3. 큰 문서 제목은 font_size_pt: 20~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
 4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
-5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.`;
+5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.
+6. 표 바깥에 있는 문서 제목·상단 인적사항·표 사이 소제목(예: 학력, 자격증, 경력 등)은 outside_paragraphs에 넣고, 해당 문구 바로 아래에 있는 표의 id(예: "t_1", "t_2", "t_3")를 before_table_id에 지정하세요. 모든 표 아래에 있는 문구는 before_table_id: null 로 두세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -196,6 +201,7 @@ interface RawElement {
 interface FillGridResult {
   orientation?: "portrait" | "landscape";
   outside_paragraphs?: Array<{
+    before_table_id?: string | null;
     position?: "above" | "below";
     text?: string;
     font_size_pt?: number;
@@ -228,29 +234,47 @@ function assembleLockedGridPage(
 ) {
   const elements: unknown[] = [];
   const outside = Array.isArray(fill.outside_paragraphs) ? fill.outside_paragraphs : [];
-  outside
-    .filter((p) => p.position === "above" && p.text)
-    .forEach((p, idx) => {
-      elements.push({
-        kind: "paragraph",
-        id: `p_above_${idx + 1}`,
-        text: p.text || "",
-        font_size_pt: p.font_size_pt || 11,
-        bold: Boolean(p.bold),
-        underline: Boolean(p.underline),
-        h_align: p.h_align || "left",
-        color_hex: p.color_hex || "000000",
-        space_before_pt: 0,
-        space_after_pt: 4,
-      });
+  const fills = fill.cell_fills || {};
+  const firstTableId = lockedTables[0]?.id;
+  let hasTopParagraphs = false;
+  let pCounter = 0;
+
+  const pushPara = (p: NonNullable<FillGridResult["outside_paragraphs"]>[number]) => {
+    pCounter += 1;
+    elements.push({
+      kind: "paragraph",
+      id: `p_out_${pCounter}`,
+      text: p.text || "",
+      font_size_pt: p.font_size_pt || 11,
+      bold: Boolean(p.bold),
+      underline: Boolean(p.underline),
+      h_align: p.h_align || "left",
+      color_hex: p.color_hex || "000000",
+      space_before_pt: 4,
+      space_after_pt: 3,
+    });
+  };
+
+  const usedIdx = new Set<number>();
+  lockedTables.forEach((tbl, tIdx) => {
+    let insertedAboveThis = false;
+    outside.forEach((p, oIdx) => {
+      if (usedIdx.has(oIdx) || !p.text) return;
+      const matchesTarget = p.before_table_id === tbl.id;
+      const legacyAboveFirst = !p.before_table_id && tIdx === 0 && p.position === "above";
+      if (matchesTarget || legacyAboveFirst) {
+        usedIdx.add(oIdx);
+        pushPara(p);
+        insertedAboveThis = true;
+        if (tbl.id === firstTableId) hasTopParagraphs = true;
+      }
     });
 
-  const fills = fill.cell_fills || {};
-  for (const tbl of lockedTables) {
     elements.push({
       kind: "table",
       id: tbl.id,
       table_width_mm: tbl.table_width_mm,
+      space_before_mm: insertedAboveThis ? 2 : (tbl.space_before_mm || 0),
       col_widths_pct: tbl.col_widths_pct,
       row_heights_mm: tbl.row_heights_mm,
       cells: tbl.cells.map((c) => {
@@ -267,28 +291,22 @@ function assembleLockedGridPage(
         };
       }),
     });
-  }
+  });
 
-  outside
-    .filter((p) => p.position === "below" && p.text)
-    .forEach((p, idx) => {
-      elements.push({
-        kind: "paragraph",
-        id: `p_below_${idx + 1}`,
-        text: p.text || "",
-        font_size_pt: p.font_size_pt || 11,
-        bold: Boolean(p.bold),
-        underline: Boolean(p.underline),
-        h_align: p.h_align || "left",
-        color_hex: p.color_hex || "000000",
-        space_before_pt: 4,
-        space_after_pt: 4,
-      });
-    });
+  outside.forEach((p, oIdx) => {
+    if (!usedIdx.has(oIdx) && p.text) {
+      pushPara(p);
+    }
+  });
+
+  const finalMargins = marginsMm ? { ...marginsMm } : { top: 12, right: 12, bottom: 12, left: 12 };
+  if (hasTopParagraphs) {
+    finalMargins.top = 12;
+  }
 
   return {
     orientation: fill.orientation === "landscape" ? "landscape" : "portrait",
-    margins_mm: marginsMm || { top: 12, right: 12, bottom: 12, left: 12 },
+    margins_mm: finalMargins,
     elements,
   };
 }
@@ -393,6 +411,8 @@ export default {
       const manifest = isFillGrid
         ? body.lockedTables!.map((t) => ({
             id: t.id,
+            y_start_pct: t.y_start_pct,
+            y_end_pct: t.y_end_pct,
             cells: t.cells.map((c) => ({
               key: c.key,
               row: c.row,
