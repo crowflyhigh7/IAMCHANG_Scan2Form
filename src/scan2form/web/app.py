@@ -53,8 +53,12 @@ async def create_job(
     file: UploadFile = File(...),
     dpi: int = Form(300),
     lang: str = Form("korean"),
+    output_format: str = Form("both"),
     use_vlm: bool = Form(False),
 ) -> dict[str, Any]:
+    if output_format not in {"xlsx", "docx", "both"}:
+        raise HTTPException(status_code=400, detail="output_format must be 'xlsx', 'docx', or 'both'.")
+
     filename = Path(file.filename or "upload.png").name
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -72,10 +76,16 @@ async def create_job(
         ocr_lang=lang,
         use_vlm=use_vlm,
     )
-    record = job_manager.submit_job(filename=filename, content=content, config=cfg)
+    record = job_manager.submit_job(
+        filename=filename,
+        content=content,
+        config=cfg,
+        output_format=output_format,
+    )
     return {
         "job_id": record.job_id,
         "filename": record.filename,
+        "output_format": record.output_format,
         "status": record.status,
         "stage": record.stage,
     }
@@ -90,6 +100,7 @@ def get_job_status(job_id: str) -> dict[str, Any]:
     resp: dict[str, Any] = {
         "job_id": job.job_id,
         "filename": job.filename,
+        "output_format": job.output_format,
         "status": job.status,
         "stage": job.stage,
         "error": job.error,
@@ -102,11 +113,12 @@ def get_job_status(job_id: str) -> dict[str, Any]:
             f"/api/jobs/{job.job_id}/pages/{i + 1}/preview"
             for i in range(job.page_count)
         ]
-        resp["downloads"] = {
-            "xlsx": f"/api/jobs/{job.job_id}/download/xlsx",
-            "docx": f"/api/jobs/{job.job_id}/download/docx",
-            "ir": f"/api/jobs/{job.job_id}/download/ir",
-        }
+        downloads: dict[str, str] = {"ir": f"/api/jobs/{job.job_id}/download/ir"}
+        if job.xlsx_path is not None:
+            downloads["xlsx"] = f"/api/jobs/{job.job_id}/download/xlsx"
+        if job.docx_path is not None:
+            downloads["docx"] = f"/api/jobs/{job.job_id}/download/docx"
+        resp["downloads"] = downloads
     return resp
 
 

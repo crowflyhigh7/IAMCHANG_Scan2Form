@@ -90,3 +90,36 @@ def test_upload_poll_edit_and_download(tmp_path: Path) -> None:
     res_docx = client.get(f"/api/jobs/{job_id}/download/docx")
     assert res_docx.status_code == 200
     assert len(res_docx.content) > 1000
+
+
+def test_output_format_selection(tmp_path: Path) -> None:
+    png_path = tmp_path / "web_xlsx_only.png"
+    generate_sample_invoice(png_path, None, skew_deg=1.5, add_noise=True)
+
+    client = TestClient(app)
+    with png_path.open("rb") as f:
+        res_post = client.post(
+            "/api/jobs",
+            files={"file": ("web_xlsx_only.png", f, "image/png")},
+            data={"dpi": "300", "lang": "korean", "output_format": "xlsx", "use_vlm": "false"},
+        )
+    assert res_post.status_code == 200
+    job_id = res_post.json()["job_id"]
+
+    job_data = None
+    deadline = time.time() + 60.0
+    while time.time() < deadline:
+        res_get = client.get(f"/api/jobs/{job_id}")
+        assert res_get.status_code == 200
+        job_data = res_get.json()
+        if job_data["status"] == "completed":
+            break
+        if job_data["status"] == "failed":
+            raise AssertionError(f"Web job failed: {job_data['error']}")
+        time.sleep(0.5)
+
+    assert job_data is not None and job_data["status"] == "completed"
+    assert "xlsx" in job_data["downloads"]
+    assert "docx" not in job_data["downloads"]
+    assert client.get(f"/api/jobs/{job_id}/download/xlsx").status_code == 200
+    assert client.get(f"/api/jobs/{job_id}/download/docx").status_code == 400

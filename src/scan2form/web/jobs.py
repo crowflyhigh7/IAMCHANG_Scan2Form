@@ -33,6 +33,7 @@ class JobRecord:
     input_path: Path
     work_dir: Path
     config: PipelineConfig
+    output_format: str = "both"
     status: str = "queued"  # queued | processing | completed | failed
     stage: str = "대기 중"
     error: str | None = None
@@ -62,7 +63,13 @@ class JobManager:
             self._ocr_engines[lang] = RapidOCREngine(lang=lang)
         return self._ocr_engines[lang]
 
-    def submit_job(self, filename: str, content: bytes, config: PipelineConfig) -> JobRecord:
+    def submit_job(
+        self,
+        filename: str,
+        content: bytes,
+        config: PipelineConfig,
+        output_format: str = "both",
+    ) -> JobRecord:
         """Persist uploaded bytes and enqueue conversion job."""
         job_id = uuid.uuid4().hex[:12]
         work_dir = self.base_dir / job_id
@@ -76,6 +83,7 @@ class JobManager:
             input_path=input_path,
             work_dir=work_dir,
             config=config,
+            output_format=output_format,
         )
         with self._lock:
             self._jobs[job_id] = record
@@ -174,16 +182,20 @@ class JobManager:
                 del prep, bgr_img
                 gc.collect()
 
-            job.stage = "4단계: .xlsx / .docx 오피스 파일 생성 중"
+            job.stage = "4단계: 오피스 파일 생성 중"
             t_s4 = time.perf_counter()
             stem = Path(job.filename).stem
             ir_path = job.work_dir / f"{stem}.ir.json"
-            xlsx_path = job.work_dir / f"{stem}.xlsx"
-            docx_path = job.work_dir / f"{stem}.docx"
-
             doc_ir.save_json(ir_path)
-            generate_xlsx(doc_ir, xlsx_path, cfg)
-            generate_docx(doc_ir, docx_path, cfg)
+
+            xlsx_path: Path | None = None
+            docx_path: Path | None = None
+            if job.output_format in ("xlsx", "both"):
+                xlsx_path = job.work_dir / f"{stem}.xlsx"
+                generate_xlsx(doc_ir, xlsx_path, cfg)
+            if job.output_format in ("docx", "both"):
+                docx_path = job.work_dir / f"{stem}.docx"
+                generate_docx(doc_ir, docx_path, cfg)
             timings["stage4_generate"] = round(time.perf_counter() - t_s4, 3)
 
             job.doc_ir = doc_ir

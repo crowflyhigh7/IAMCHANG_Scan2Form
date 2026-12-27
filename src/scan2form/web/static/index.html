@@ -315,6 +315,14 @@
         </div>
         <div class="options">
           <label class="opt">
+            출력 형식
+            <select id="formatSelect">
+              <option value="both" selected>Excel + Word 모두</option>
+              <option value="xlsx">Excel (.xlsx)만</option>
+              <option value="docx">Word (.docx)만</option>
+            </select>
+          </label>
+          <label class="opt">
             해상도 (DPI)
             <select id="dpiSelect">
               <option value="300" selected>300 DPI (표준)</option>
@@ -459,6 +467,7 @@
 
       const fd = new FormData();
       fd.append("file", selectedFile);
+      fd.append("output_format", document.getElementById("formatSelect").value);
       fd.append("dpi", document.getElementById("dpiSelect").value);
       fd.append("lang", document.getElementById("langSelect").value);
       fd.append("use_vlm", document.getElementById("vlmCheck").checked ? "true" : "false");
@@ -510,6 +519,9 @@
 
     function renderWorkspace(data) {
       workspace.classList.add("visible");
+      const dl = data.downloads || {};
+      document.getElementById("dlXlsxBtn").style.display = dl.xlsx ? "" : "none";
+      document.getElementById("dlDocxBtn").style.display = dl.docx ? "" : "none";
       pageSelect.innerHTML = "";
       (data.ir.pages || []).forEach((_, idx) => {
         const opt = document.createElement("option");
