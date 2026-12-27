@@ -432,6 +432,8 @@
       aiOnlyBtn.disabled = false;
     }
 
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("drop", (e) => e.preventDefault());
     dropzone.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", (e) => setFile(e.target.files[0]));
     dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
@@ -1200,22 +1202,8 @@
         }));
 
         let curRow = 1;
-        for (const elem of (page.elements || [])) {
-          if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
-            const cropped = elem._croppedDataUrl
-              ? { dataUrl: elem._croppedDataUrl, width: elem._croppedW || 100, height: elem._croppedH || 120 }
-              : await cropImageFromDataUrl(pageImages[pIdx], elem.bbox_pct);
-            const b64 = cropped.dataUrl.split(",")[1];
-            const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
-            const wPx = Math.round(((elem.width_mm || 30) / 25.4) * 96);
-            const hPx = Math.round(wPx * (cropped.height / Math.max(1, cropped.width)));
-            children.push(
-              new D.Paragraph({
-                alignment: docxAlign(elem.h_align),
-                children: [new D.ImageRun({ data: bytes, transformation: { width: wPx, height: hPx } })],
-              }),
-            );
-          } else if (elem.kind === "paragraph") {
+        (page.elements || []).forEach((elem) => {
+          if (elem.kind === "paragraph") {
             if (baseColWidths.length > 1) ws.mergeCells(curRow, 1, curRow, baseColWidths.length);
             const cell = ws.getCell(curRow, 1);
             cell.value = elem.text || "";
@@ -1486,7 +1474,7 @@
           }
         }
 
-        return {
+        sections.push({
           properties: {
             page: {
               size: { orientation: isLand ? D.PageOrientation.LANDSCAPE : D.PageOrientation.PORTRAIT },
