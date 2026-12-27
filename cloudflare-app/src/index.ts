@@ -384,10 +384,10 @@ export default {
         return jsonResponse({ error: "imageBase64가 필요합니다." }, 400);
       }
 
-      const model = env.GEMINI_MODEL || "gemini-2.5-flash";
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model,
-      )}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+      const primaryModel = env.GEMINI_MODEL || "gemini-2.5-flash";
+      const candidateModels = Array.from(
+        new Set([primaryModel, "gemini-2.5-flash-lite", "gemini-2.0-flash"]),
+      );
 
       const isFillGrid = body.mode === "fill_grid" && Array.isArray(body.lockedTables) && body.lockedTables.length > 0;
       const manifest = isFillGrid
@@ -410,49 +410,95 @@ export default {
 
       const started = Date.now();
       try {
-        const geminiRes = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: isFillGrid ? FILL_GRID_SYSTEM_PROMPT : SYSTEM_PROMPT }],
-            },
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  { text: userPrompt },
+        let geminiJson: {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        } | null = null;
+        let usedModel = primaryModel;
+        let lastStatus = 502;
+        let lastErrText = "";
+
+        for (const candidate of candidateModels) {
+          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            candidate,
+          )}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+
+          const generationConfig: Record<string, unknown> = {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          };
+          if (candidate.startsWith("gemini-2.5")) {
+            generationConfig.thinkingConfig = {
+              thinkingBudget: isFillGrid ? 1024 : 2048,
+            };
+          }
+
+          const maxAttempts = candidate === primaryModel ? 2 : 1;
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const geminiRes = await fetch(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                systemInstruction: {
+                  parts: [{ text: isFillGrid ? FILL_GRID_SYSTEM_PROMPT : SYSTEM_PROMPT }],
+                },
+                contents: [
                   {
-                    inlineData: {
-                      mimeType,
-                      data: imageBase64,
-                    },
+                    role: "user",
+                    parts: [
+                      { text: userPrompt },
+                      {
+                        inlineData: {
+                          mimeType,
+                          data: imageBase64,
+                        },
+                      },
+                    ],
                   },
                 ],
-              },
-            ],
-            generationConfig: {
-              temperature: 0.1,
-              responseMimeType: "application/json",
-              thinkingConfig: {
-                thinkingBudget: isFillGrid ? 1024 : 2048,
-              },
-            },
-          }),
-        });
+                generationConfig,
+              }),
+            });
 
-        if (!geminiRes.ok) {
-          const errText = await geminiRes.text();
-          logEvent("error", "gemini_api_error", { status: geminiRes.status, errText: errText.slice(0, 300) });
-          return jsonResponse(
-            { error: `Gemini API 오류 (${geminiRes.status}): ${errText.slice(0, 200)}` },
-            502,
-          );
+            if (geminiRes.ok) {
+              geminiJson = (await geminiRes.json()) as {
+                candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              };
+              usedModel = candidate;
+              break;
+            }
+
+            lastStatus = geminiRes.status;
+            lastErrText = await geminiRes.text();
+            logEvent("error", "gemini_api_error", {
+              model: candidate,
+              attempt,
+              status: lastStatus,
+              errText: lastErrText.slice(0, 250),
+            });
+
+            const retryable = lastStatus === 429 || lastStatus === 500 || lastStatus === 503;
+            if (!retryable) {
+              return jsonResponse(
+                { error: `Gemini API 오류 (${lastStatus}): ${lastErrText.slice(0, 200)}` },
+                502,
+              );
+            }
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 900));
+            }
+          }
+
+          if (geminiJson) break;
         }
 
-        const geminiJson = (await geminiRes.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
+        if (!geminiJson) {
+          const msg =
+            lastStatus === 503 || lastStatus === 429
+              ? `Gemini 서버가 일시적으로 혼잡합니다 (${lastStatus}). 잠시 후 다시 [2단계: 이 격자에 AI 텍스트 채우기]를 눌러주세요.`
+              : `Gemini API 오류 (${lastStatus}): ${lastErrText.slice(0, 200)}`;
+          return jsonResponse({ error: msg }, 503);
+        }
+
         const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || "";
         if (!rawText) {
           return jsonResponse({ error: "Gemini 응답이 비어 있습니다." }, 502);
@@ -463,12 +509,12 @@ export default {
           ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult, body.margins_mm)
           : normalizePageIR(rawJson);
         logEvent("info", "analyze_success", {
-          model,
+          model: usedModel,
           mode: isFillGrid ? "fill_grid" : "ai_only",
           pageIndex: body.pageIndex ?? 0,
           elapsedMs: Date.now() - started,
         });
-        return jsonResponse({ ok: true, model, mode: isFillGrid ? "fill_grid" : "ai_only", page: parsed });
+        return jsonResponse({ ok: true, model: usedModel, mode: isFillGrid ? "fill_grid" : "ai_only", page: parsed });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         logEvent("error", "analyze_exception", { message });
