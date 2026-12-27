@@ -789,6 +789,7 @@
             if (occupied[r][c]) continue;
             let cEnd = c;
             while (cEnd + 1 < nCols) {
+              if (occupied[r][cEnd + 1]) break;
               const bx = colEdges[cEnd + 1];
               if (hasSegInk(vMask, bx, rowEdges[r] + 5, bx, rowEdges[r + 1] - 5)) break;
               cEnd++;
