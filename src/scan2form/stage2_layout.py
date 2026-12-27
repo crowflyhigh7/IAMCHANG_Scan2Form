@@ -18,7 +18,7 @@ from scan2form.schema import (
     TableCell,
     px_to_mm,
 )
-from scan2form.stage2_ocr import OCRLine
+from scan2form.stage2_ocr import OCRLine, RapidOCREngine
 
 _DATE_RE = re.compile(r"^\d{4}[-./년]\s*\d{1,2}[-./월]\s*\d{1,2}일?$")
 _CURRENCY_RE = re.compile(r"^[₩$€¥]?\s*[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*원?$|^[₩$€¥]\s*[+-]?\d+(?:\.\d+)?$|\d+원$")
@@ -62,20 +62,20 @@ def _cluster_positions(positions: np.ndarray, tol_px: int) -> list[int]:
     return [int(round(sum(c) / len(c))) for c in clusters]
 
 
-def _extract_grid_lines(binary_img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _extract_grid_lines(binary_img: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Extract horizontal and vertical ruling line masks (255 = line) from binary_img (0=ink, 255=bg)."""
     h, w = binary_img.shape[:2]
     inv = np.where(binary_img < 128, np.uint8(255), np.uint8(0))
 
-    kw = max(25, w // 35)
-    kh = max(25, h // 35)
+    kw = max(70, w // 25)
+    kh = max(70, h // 42)
 
     h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 1))
     v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, kh))
 
     h_lines = cv2.dilate(cv2.erode(inv, h_kernel, iterations=1), h_kernel, iterations=1)
     v_lines = cv2.dilate(cv2.erode(inv, v_kernel, iterations=1), v_kernel, iterations=1)
-    return h_lines, v_lines
+    return h_lines, v_lines, kw, kh
 
 
 def _has_segment_ink(line_mask: np.ndarray, x1: int, y1: int, x2: int, y2: int, band: int = 4) -> bool:
@@ -104,14 +104,19 @@ def _detect_tables(
     dpi: int,
 ) -> list[tuple[TableBlock, np.ndarray, np.ndarray]]:
     """Detect bordered tables and their merged cell grid via OpenCV morphological lines."""
-    h_lines, v_lines = _extract_grid_lines(binary_img)
+    h_lines, v_lines, kw, kh = _extract_grid_lines(binary_img)
     grid = cv2.bitwise_or(h_lines, v_lines)
     # Connect tiny corner gaps so each table forms one connected component
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
     closed = cv2.dilate(grid, close_kernel, iterations=1)
 
+    inter_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    h_dil = cv2.dilate(h_lines, inter_kernel, iterations=1)
+    v_dil = cv2.dilate(v_lines, inter_kernel, iterations=1)
+
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    tol_px = max(4, dpi // 50)
+    tol_px = max(10, dpi // 25)
+    seg_band = max(6, tol_px // 2)
     tables: list[tuple[TableBlock, np.ndarray, np.ndarray]] = []
 
     raw_regions: list[tuple[int, int, int, int]] = []
@@ -127,17 +132,30 @@ def _detect_tables(
     for idx, (rx1, ry1, rx2, ry2) in enumerate(raw_regions):
         roi_h = h_lines[ry1:ry2, rx1:rx2]
         roi_v = v_lines[ry1:ry2, rx1:rx2]
+        roi_h_dil = h_dil[ry1:ry2, rx1:rx2]
+        roi_v_dil = v_dil[ry1:ry2, rx1:rx2]
 
-        # Find row positions where horizontal ink spans at least 25% of table width
-        h_proj = np.sum(roi_h > 0, axis=1)
-        h_ys = np.where(h_proj >= max(20, (rx2 - rx1) * 0.25))[0] + ry1
+        # Intersection-filtered connected components keep partial dividers while rejecting underlines/strokes
+        n_h, labels_h, stats_h, _ = cv2.connectedComponentsWithStats(roi_h)
+        h_ys: list[int] = []
+        for c_id in range(1, n_h):
+            w_comp = int(stats_h[c_id, cv2.CC_STAT_WIDTH])
+            h_comp = int(stats_h[c_id, cv2.CC_STAT_HEIGHT])
+            if w_comp >= kw and h_comp <= 24:
+                if np.any(roi_v_dil[labels_h == c_id] > 0):
+                    h_ys.append(int(stats_h[c_id, cv2.CC_STAT_TOP]) + h_comp // 2 + ry1)
 
-        # Find column positions where vertical ink spans at least 25% of table height
-        v_proj = np.sum(roi_v > 0, axis=0)
-        v_xs = np.where(v_proj >= max(20, (ry2 - ry1) * 0.25))[0] + rx1
+        n_v, labels_v, stats_v, _ = cv2.connectedComponentsWithStats(roi_v)
+        v_xs: list[int] = []
+        for c_id in range(1, n_v):
+            w_comp = int(stats_v[c_id, cv2.CC_STAT_WIDTH])
+            h_comp = int(stats_v[c_id, cv2.CC_STAT_HEIGHT])
+            if h_comp >= kh and w_comp <= 24:
+                if np.any(roi_h_dil[labels_v == c_id] > 0):
+                    v_xs.append(int(stats_v[c_id, cv2.CC_STAT_LEFT]) + w_comp // 2 + rx1)
 
-        row_edges = _cluster_positions(h_ys, tol_px)
-        col_edges = _cluster_positions(v_xs, tol_px)
+        row_edges = _cluster_positions(np.array(h_ys, dtype=np.int32), tol_px)
+        col_edges = _cluster_positions(np.array(v_xs, dtype=np.int32), tol_px)
 
         if len(row_edges) < 2 or len(col_edges) < 2:
             continue
@@ -158,7 +176,7 @@ def _detect_tables(
                 while c_end + 1 < n_cols:
                     bx = col_edges[c_end + 1]
                     by1, by2 = row_edges[r], row_edges[r + 1]
-                    if _has_segment_ink(v_lines, bx, by1 + 4, bx, by2 - 4, band=tol_px):
+                    if _has_segment_ink(v_lines, bx, by1 + 6, bx, by2 - 6, band=seg_band):
                         break
                     c_end += 1
 
@@ -167,7 +185,7 @@ def _detect_tables(
                 while r_end + 1 < n_rows:
                     by = row_edges[r_end + 1]
                     bx1, bx2 = col_edges[c], col_edges[c_end + 1]
-                    if _has_segment_ink(h_lines, bx1 + 4, by, bx2 - 4, by, band=tol_px):
+                    if _has_segment_ink(h_lines, bx1 + 6, by, bx2 - 6, by, band=seg_band):
                         break
                     # Ensure all sub-cells in the next row are unvisited
                     if np.any(visited[r_end + 1, c : c_end + 1]):
@@ -356,6 +374,8 @@ def analyze_page_layout(
     binary_img: np.ndarray,
     ocr_lines: list[OCRLine],
     config: PipelineConfig,
+    ocr_engine: RapidOCREngine | None = None,
+    enhanced_gray: np.ndarray | None = None,
 ) -> LayoutResult:
     """Build PageIR from Stage 1 images and Stage 2A OCR lines."""
     h, w = color_img.shape[:2]
@@ -396,6 +416,7 @@ def analyze_page_layout(
             outside_lines.append(ln)
 
     cell_line_boxes: dict[tuple[str, int, int], list[BBox]] = {}
+    inset = max(5, dpi // 50)
     for tbl in tables:
         for cell in tbl.cells:
             key = (tbl.block_id, cell.row, cell.col)
@@ -406,6 +427,41 @@ def analyze_page_layout(
                 cell.confidence = conf
                 cell.data_type = classify_data_type(text)  # type: ignore[assignment]
                 cell_line_boxes[key] = [ln.bbox for ln in assigned_lines]
+
+            # Cell-crop OCR fallback for missed or low-confidence bordered cells
+            if (
+                ocr_engine is not None
+                and enhanced_gray is not None
+                and (not cell.text or cell.confidence < 0.82)
+                and cell.bbox.width >= 24
+                and cell.bbox.height >= 24
+            ):
+                cx1 = max(0, int(round(cell.bbox.x1)) + inset)
+                cy1 = max(0, int(round(cell.bbox.y1)) + inset)
+                cx2 = min(w, int(round(cell.bbox.x2)) - inset)
+                cy2 = min(h, int(round(cell.bbox.y2)) - inset)
+                if cx2 > cx1 + 10 and cy2 > cy1 + 10:
+                    patch_bin = binary_img[cy1:cy2, cx1:cx2]
+                    ink_pixels = int(np.sum(patch_bin < 128))
+                    ink_ratio = ink_pixels / float(patch_bin.size)
+                    if ink_pixels >= 20 and 0.004 <= ink_ratio <= 0.65:
+                        crop_gray = enhanced_gray[cy1:cy2, cx1:cx2]
+                        crop_lines = ocr_engine.recognize_crop(crop_gray)
+                        if crop_lines:
+                            crop_text, crop_conf = _sort_and_join_lines(crop_lines)
+                            if crop_text and (not cell.text or crop_conf >= cell.confidence):
+                                cell.text = crop_text
+                                cell.confidence = crop_conf
+                                cell.data_type = classify_data_type(crop_text)  # type: ignore[assignment]
+                                cell_line_boxes[key] = [
+                                    BBox(
+                                        x1=ln.bbox.x1 + cx1,
+                                        y1=ln.bbox.y1 + cy1,
+                                        x2=ln.bbox.x2 + cx1,
+                                        y2=ln.bbox.y2 + cy1,
+                                    )
+                                    for ln in crop_lines
+                                ]
 
     paragraphs, para_boxes = _group_outside_lines(outside_lines, w, h)
 

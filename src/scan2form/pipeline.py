@@ -67,6 +67,8 @@ def run_pipeline(
             binary_img=prep.binary_img,
             ocr_lines=ocr_lines,
             config=cfg,
+            ocr_engine=ocr_engine,
+            enhanced_gray=prep.enhanced_gray,
         )
         timings[f"page_{idx + 1}_stage2"] = round(time.perf_counter() - t_s2, 3)
 

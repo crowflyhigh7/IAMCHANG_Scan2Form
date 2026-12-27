@@ -259,14 +259,16 @@
     table.ir-table {
       width: 100%;
       border-collapse: collapse;
-      table-layout: auto;
+      table-layout: fixed;
     }
     table.ir-table td {
       border: 1px solid #cbd5e1;
       padding: 6px 8px;
-      min-width: 36px;
+      min-width: 20px;
       vertical-align: middle;
       word-break: keep-all;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
     }
     table.ir-table td:focus {
       outline: 2px solid #0284c7;
@@ -546,6 +548,26 @@
         } else if (elem.kind === "table") {
           const table = document.createElement("table");
           table.className = "ir-table";
+          const colWidths = elem.col_widths_mm || [];
+          const rowHeights = elem.row_heights_mm || [];
+          const totalWidthMm = colWidths.reduce((a, b) => a + b, 0) || 1;
+          if (colWidths.length > 0) {
+            const colgroup = document.createElement("colgroup");
+            colWidths.forEach((wMm) => {
+              const col = document.createElement("col");
+              col.style.width = `${((wMm / totalWidthMm) * 100).toFixed(2)}%`;
+              colgroup.appendChild(col);
+            });
+            table.appendChild(colgroup);
+          }
+
+          const borderCss = (b) => {
+            if (!b || !b.present || b.style === "none") return "1px dashed #e2e8f0";
+            const px = b.style === "thick" ? "2.5px" : b.style === "medium" ? "1.5px" : "1px";
+            const st = b.style === "dashed" ? "dashed" : "solid";
+            return `${px} ${st} #${b.color_hex || "1e293b"}`;
+          };
+
           const nRows = Math.max(1, (elem.row_edges_px || []).length - 1);
           const cellMap = new Map();
           (elem.cells || []).forEach((c) => cellMap.set(`${c.row}:${c.col}`, c));
@@ -553,6 +575,9 @@
           const occupied = new Set();
           for (let r = 0; r < nRows; r++) {
             const tr = document.createElement("tr");
+            if (rowHeights[r]) {
+              tr.style.height = `${Math.max(24, Math.round(rowHeights[r] * 2.8))}px`;
+            }
             const nCols = Math.max(1, (elem.col_edges_px || []).length - 1);
             for (let c = 0; c < nCols; c++) {
               if (occupied.has(`${r}:${c}`)) continue;
@@ -573,7 +598,14 @@
               if (st.text_color_hex) td.style.color = `#${st.text_color_hex}`;
               td.style.fontWeight = st.bold ? "700" : "400";
               td.style.textAlign = st.h_align || "left";
-              td.style.fontSize = `${Math.max(11, Math.min(18, (st.font_size_pt || 10) * 1.15))}px`;
+              td.style.verticalAlign = st.v_align === "center" ? "middle" : (st.v_align || "middle");
+              td.style.fontSize = `${Math.max(10, Math.min(18, (st.font_size_pt || 10) * 1.1))}px`;
+              if (st.borders) {
+                td.style.borderTop = borderCss(st.borders.top);
+                td.style.borderBottom = borderCss(st.borders.bottom);
+                td.style.borderLeft = borderCss(st.borders.left);
+                td.style.borderRight = borderCss(st.borders.right);
+              }
 
               td.addEventListener("input", () => {
                 td.classList.add("dirty");

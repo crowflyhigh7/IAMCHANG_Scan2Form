@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
@@ -68,3 +69,33 @@ class RapidOCREngine:
                 )
             )
         return lines
+
+    def recognize_crop(self, gray_crop: np.ndarray, pad: int = 24) -> list[OCRLine]:
+        """Run OCR on a small cropped cell image with white border padding."""
+        if gray_crop.size == 0:
+            return []
+        padded = cv2.copyMakeBorder(
+            gray_crop,
+            pad,
+            pad,
+            pad,
+            pad,
+            borderType=cv2.BORDER_CONSTANT,
+            value=255,
+        )
+        lines = self.recognize(padded)
+        adjusted: list[OCRLine] = []
+        for ln in lines:
+            adjusted.append(
+                OCRLine(
+                    bbox=BBox(
+                        x1=max(0.0, ln.bbox.x1 - pad),
+                        y1=max(0.0, ln.bbox.y1 - pad),
+                        x2=max(0.0, ln.bbox.x2 - pad),
+                        y2=max(0.0, ln.bbox.y2 - pad),
+                    ),
+                    text=ln.text,
+                    confidence=ln.confidence,
+                )
+            )
+        return adjusted
