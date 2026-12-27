@@ -1036,7 +1036,63 @@
       docSheet.style.padding = `${Math.round((m.top || 12) * pxPerMm)}px ${Math.round((m.right || 12) * pxPerMm)}px ${Math.round((m.bottom || 12) * pxPerMm)}px ${Math.round((m.left || 12) * pxPerMm)}px`;
 
       for (const elem of (page.elements || [])) {
-        if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
+        if (elem.kind === "split_row" && elem.image) {
+          const cropped = await cropImageFromDataUrl(pageImages[idx], elem.image.bbox_pct);
+          elem.image._croppedDataUrl = cropped.dataUrl;
+          elem.image._croppedW = cropped.width;
+          elem.image._croppedH = cropped.height;
+
+          const rowDiv = document.createElement("div");
+          rowDiv.style.display = "flex";
+          rowDiv.style.alignItems = "flex-start";
+          rowDiv.style.gap = "18px";
+          rowDiv.style.margin = "6px 0 10px 0";
+
+          const imgCol = document.createElement("div");
+          imgCol.style.flexShrink = "0";
+          const imgEl = document.createElement("img");
+          imgEl.src = cropped.dataUrl;
+          imgEl.style.width = `${Math.round((elem.image.width_mm || 30) * pxPerMm)}px`;
+          imgEl.style.height = "auto";
+          imgEl.style.borderRadius = "2px";
+          imgCol.appendChild(imgEl);
+
+          const textCol = document.createElement("div");
+          textCol.style.flex = "1";
+          textCol.style.display = "flex";
+          textCol.style.flexDirection = "column";
+          textCol.style.gap = "4px";
+          const textareas = [];
+          (elem.paragraphs || []).forEach((p) => {
+            const ta = document.createElement("textarea");
+            ta.className = "editable-para";
+            ta.spellcheck = false;
+            ta.rows = Math.max(1, ((p.text || "").match(/\n/g) || []).length + 1);
+            ta.value = p.text || "";
+            ta.style.fontSize = `${Math.max(9, p.font_size_pt || 11) * 1.25}px`;
+            ta.style.fontWeight = p.bold ? "700" : "400";
+            ta.style.textDecoration = p.underline ? "underline" : "none";
+            ta.style.textAlign = p.h_align || "left";
+            ta.style.color = `#${p.color_hex || "111827"}`;
+            ta.addEventListener("input", () => {
+              p.text = ta.value;
+              ta.style.height = "auto";
+              ta.style.height = `${ta.scrollHeight}px`;
+            });
+            textCol.appendChild(ta);
+            textareas.push(ta);
+          });
+
+          if (elem.image_side === "right") {
+            rowDiv.appendChild(textCol);
+            rowDiv.appendChild(imgCol);
+          } else {
+            rowDiv.appendChild(imgCol);
+            rowDiv.appendChild(textCol);
+          }
+          docSheet.appendChild(rowDiv);
+          textareas.forEach((ta) => { ta.style.height = `${ta.scrollHeight}px`; });
+        } else if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
           const cropped = await cropImageFromDataUrl(pageImages[idx], elem.bbox_pct);
           elem._croppedDataUrl = cropped.dataUrl;
           elem._croppedW = cropped.width;
@@ -1202,21 +1258,27 @@
         }));
 
         let curRow = 1;
+        const writeParaRow = (p) => {
+          if (baseColWidths.length > 1) ws.mergeCells(curRow, 1, curRow, baseColWidths.length);
+          const cell = ws.getCell(curRow, 1);
+          cell.value = p.text || "";
+          cell.font = {
+            name: "맑은 고딕",
+            size: p.font_size_pt || 11,
+            bold: Boolean(p.bold),
+            underline: Boolean(p.underline),
+            color: { argb: `FF${p.color_hex || "000000"}` },
+          };
+          cell.alignment = { horizontal: p.h_align || "left", vertical: "middle", wrapText: true };
+          ws.getRow(curRow).height = Math.max(20, (p.font_size_pt || 11) * 1.8);
+          curRow += 1;
+        };
+
         (page.elements || []).forEach((elem) => {
-          if (elem.kind === "paragraph") {
-            if (baseColWidths.length > 1) ws.mergeCells(curRow, 1, curRow, baseColWidths.length);
-            const cell = ws.getCell(curRow, 1);
-            cell.value = elem.text || "";
-            cell.font = {
-              name: "맑은 고딕",
-              size: elem.font_size_pt || 11,
-              bold: Boolean(elem.bold),
-              underline: Boolean(elem.underline),
-              color: { argb: `FF${elem.color_hex || "000000"}` },
-            };
-            cell.alignment = { horizontal: elem.h_align || "left", vertical: "middle", wrapText: true };
-            ws.getRow(curRow).height = Math.max(20, (elem.font_size_pt || 11) * 1.8);
-            curRow += 1;
+          if (elem.kind === "split_row") {
+            (elem.paragraphs || []).forEach(writeParaRow);
+          } else if (elem.kind === "paragraph") {
+            writeParaRow(elem);
           } else if (elem.kind === "table") {
             if (curRow > 1) {
               const spacerPt = elem.space_before_mm ? Math.max(8, Math.round((elem.space_before_mm / 25.4) * 72)) : 8;
@@ -1338,7 +1400,63 @@
         const children = [];
 
         for (const elem of (page.elements || [])) {
-          if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
+          if (elem.kind === "split_row" && elem.image) {
+            const cropped = elem.image._croppedDataUrl
+              ? { dataUrl: elem.image._croppedDataUrl, width: elem.image._croppedW || 100, height: elem.image._croppedH || 120 }
+              : await cropImageFromDataUrl(pageImages[pIdx], elem.image.bbox_pct);
+            const b64 = cropped.dataUrl.split(",")[1];
+            const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+            const imgWmm = elem.image.width_mm || 30;
+            const imgTwips = Math.max(1200, Math.round(((imgWmm + 4) / 25.4) * 1440));
+            const textTwips = Math.max(2000, usableTwips - imgTwips);
+            const wPx = Math.round((imgWmm / 25.4) * 96);
+            const hPx = Math.round(wPx * (cropped.height / Math.max(1, cropped.width)));
+            const noBorders = {
+              top: docxBorder("none"),
+              bottom: docxBorder("none"),
+              left: docxBorder("none"),
+              right: docxBorder("none"),
+            };
+            const imgCell = new D.TableCell({
+              borders: noBorders,
+              verticalAlign: D.VerticalAlign.TOP,
+              children: [
+                new D.Paragraph({
+                  alignment: D.AlignmentType.CENTER,
+                  children: [new D.ImageRun({ data: bytes, transformation: { width: wPx, height: hPx } })],
+                }),
+              ],
+            });
+            const textCell = new D.TableCell({
+              borders: noBorders,
+              verticalAlign: D.VerticalAlign.TOP,
+              children: (elem.paragraphs || []).map(
+                (p) =>
+                  new D.Paragraph({
+                    alignment: docxAlign(p.h_align),
+                    spacing: { before: (p.space_before_pt || 0) * 20, after: (p.space_after_pt || 3) * 20 },
+                    children: [
+                      new D.TextRun({
+                        text: p.text || "",
+                        font: { name: "맑은 고딕", eastAsia: "맑은 고딕" },
+                        size: Math.round((p.font_size_pt || 11) * 2),
+                        bold: Boolean(p.bold),
+                        underline: p.underline ? {} : undefined,
+                        color: p.color_hex || "000000",
+                      }),
+                    ],
+                  }),
+              ),
+            });
+            const isRight = elem.image_side === "right";
+            children.push(
+              new D.Table({
+                width: { size: usableTwips, type: D.WidthType.DXA },
+                columnWidths: isRight ? [textTwips, imgTwips] : [imgTwips, textTwips],
+                rows: [new D.TableRow({ children: isRight ? [textCell, imgCell] : [imgCell, textCell] })],
+              }),
+            );
+          } else if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
             const cropped = elem._croppedDataUrl
               ? { dataUrl: elem._croppedDataUrl, width: elem._croppedW || 100, height: elem._croppedH || 120 }
               : await cropImageFromDataUrl(pageImages[pIdx], elem.bbox_pct);

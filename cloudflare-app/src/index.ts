@@ -125,6 +125,7 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
   "outside_paragraphs": [
     {
       "before_table_id": "t_1" | "t_2" | null,
+      "y_pct": 8.5,
       "position": "above" | "below",
       "text": "표 바깥에 있는 제목/인적사항/소제목/본문",
       "font_size_pt": 11,
@@ -166,7 +167,7 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 3. 큰 문서 제목은 font_size_pt: 20~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
 4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
 5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.
-6. **표 바깥 영역(페이지 맨 위 y=0%부터 맨 아래 y=100%까지)을 절대 건너뛰지 마세요!** 첫 번째 표("t_1") 위쪽에 있는 큰 문서 제목, 성명/연락처/이메일/주소/요약 줄, 그리고 표 사이의 소제목(예: 학력, 자격증, 경력 등)을 **빠짐없이 한 줄씩 또는 문단별로** outside_paragraphs에 넣고 바로 아래 표의 id를 before_table_id에 지정하세요.
+6. **표 바깥 영역(페이지 맨 위 y=0%부터 맨 아래 y=100%까지)을 절대 건너뛰지 마세요!** 첫 번째 표("t_1") 위쪽에 있는 큰 문서 제목, 성명/연락처/이메일/주소/요약 줄, 그리고 표 사이의 소제목(예: 학력, 자격증, 경력 등)을 **빠짐없이 한 줄씩 또는 문단별로** outside_paragraphs에 넣고, 페이지 세로 위치(y_pct, 0~100)와 바로 아래 표의 id(before_table_id)를 정확히 지정하세요.
 7. 표 바깥에 증명사진·로고·도장 등 시각 이미지가 있으면 image_boxes에 정확한 bbox_pct([x1%, y1%, x2%, y2%])와 before_table_id를 함께 출력하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -207,24 +208,29 @@ interface RawElement {
   [key: string]: unknown;
 }
 
+interface OutsideParaInput {
+  before_table_id?: string | null;
+  y_pct?: number;
+  position?: "above" | "below";
+  text?: string;
+  font_size_pt?: number;
+  bold?: boolean;
+  underline?: boolean;
+  h_align?: "left" | "center" | "right";
+  color_hex?: string;
+}
+
+interface ImageBoxInput {
+  before_table_id?: string | null;
+  kind?: "photo" | "logo" | "stamp";
+  bbox_pct?: [number, number, number, number];
+  h_align?: "left" | "center" | "right";
+}
+
 interface FillGridResult {
   orientation?: "portrait" | "landscape";
-  outside_paragraphs?: Array<{
-    before_table_id?: string | null;
-    position?: "above" | "below";
-    text?: string;
-    font_size_pt?: number;
-    bold?: boolean;
-    underline?: boolean;
-    h_align?: "left" | "center" | "right";
-    color_hex?: string;
-  }>;
-  image_boxes?: Array<{
-    before_table_id?: string | null;
-    kind?: "photo" | "logo" | "stamp";
-    bbox_pct?: [number, number, number, number];
-    h_align?: "left" | "center" | "right";
-  }>;
+  outside_paragraphs?: OutsideParaInput[];
+  image_boxes?: ImageBoxInput[];
   cell_fills?: Record<
     string,
     {
@@ -256,10 +262,11 @@ function assembleLockedGridPage(
   let hasTopContent = false;
   let pCounter = 0;
   let imgCounter = 0;
+  let splitCounter = 0;
 
-  const pushPara = (p: NonNullable<FillGridResult["outside_paragraphs"]>[number]) => {
+  const toParaObj = (p: OutsideParaInput) => {
     pCounter += 1;
-    elements.push({
+    return {
       kind: "paragraph",
       id: `p_out_${pCounter}`,
       text: p.text || "",
@@ -268,36 +275,84 @@ function assembleLockedGridPage(
       underline: Boolean(p.underline),
       h_align: p.h_align || "left",
       color_hex: p.color_hex || "000000",
-      space_before_pt: 4,
-      space_after_pt: 3,
-    });
+      space_before_pt: 2,
+      space_after_pt: 2,
+    };
   };
 
-  const pushImage = (im: NonNullable<FillGridResult["image_boxes"]>[number]) => {
-    if (!Array.isArray(im.bbox_pct) || im.bbox_pct.length !== 4) return;
+  const toImgObj = (im: ImageBoxInput) => {
     imgCounter += 1;
-    const wPct = Math.max(4, Math.min(80, Number(im.bbox_pct[2]) - Number(im.bbox_pct[0])));
-    elements.push({
+    const bbox = im.bbox_pct!;
+    const wPct = Math.max(4, Math.min(80, Number(bbox[2]) - Number(bbox[0])));
+    return {
       kind: "image",
       id: `img_out_${imgCounter}`,
       image_kind: im.kind || "photo",
-      bbox_pct: im.bbox_pct,
+      bbox_pct: bbox,
       width_mm: Number(((wPct / 100) * pageWmm).toFixed(1)),
       h_align: im.h_align || "left",
+    };
+  };
+
+  const emitSlot = (slotParas: OutsideParaInput[], slotImages: ImageBoxInput[]) => {
+    const usedParas = new Set<number>();
+    const items: Array<{ y_sort: number; node: unknown }> = [];
+
+    slotImages.forEach((im) => {
+      if (!Array.isArray(im.bbox_pct) || im.bbox_pct.length !== 4) return;
+      const imgY1 = Number(im.bbox_pct[1]);
+      const imgY2 = Number(im.bbox_pct[3]);
+      const imgCenterX = (Number(im.bbox_pct[0]) + Number(im.bbox_pct[2])) * 0.5;
+      const matched: OutsideParaInput[] = [];
+
+      slotParas.forEach((p, idx) => {
+        if (usedParas.has(idx) || typeof p.y_pct !== "number") return;
+        if (p.y_pct >= imgY1 - 3 && p.y_pct <= imgY2 + 3) {
+          usedParas.add(idx);
+          matched.push(p);
+        }
+      });
+
+      if (matched.length > 0) {
+        matched.sort((a, b) => (a.y_pct ?? 0) - (b.y_pct ?? 0));
+        splitCounter += 1;
+        items.push({
+          y_sort: Math.min(imgY1, ...matched.map((m) => m.y_pct ?? imgY1)),
+          node: {
+            kind: "split_row",
+            id: `split_${splitCounter}`,
+            image_side: imgCenterX < 50 ? "left" : "right",
+            image: toImgObj(im),
+            paragraphs: matched.map(toParaObj),
+          },
+        });
+      } else {
+        items.push({ y_sort: imgY1, node: toImgObj(im) });
+      }
     });
+
+    slotParas.forEach((p, idx) => {
+      if (!usedParas.has(idx)) {
+        items.push({ y_sort: typeof p.y_pct === "number" ? p.y_pct : 50, node: toParaObj(p) });
+      }
+    });
+
+    items.sort((a, b) => a.y_sort - b.y_sort);
+    items.forEach((it) => elements.push(it.node));
+    return items.length > 0;
   };
 
   const usedParaIdx = new Set<number>();
   const usedImgIdx = new Set<number>();
   lockedTables.forEach((tbl, tIdx) => {
-    let insertedAboveThis = false;
+    const slotImages: ImageBoxInput[] = [];
+    const slotParas: OutsideParaInput[] = [];
+
     imageBoxes.forEach((im, iIdx) => {
       if (usedImgIdx.has(iIdx)) return;
       if (im.before_table_id === tbl.id || (!im.before_table_id && tIdx === 0)) {
         usedImgIdx.add(iIdx);
-        pushImage(im);
-        insertedAboveThis = true;
-        if (tbl.id === firstTableId) hasTopContent = true;
+        slotImages.push(im);
       }
     });
     outside.forEach((p, oIdx) => {
@@ -306,11 +361,12 @@ function assembleLockedGridPage(
       const legacyAboveFirst = !p.before_table_id && tIdx === 0 && p.position === "above";
       if (matchesTarget || legacyAboveFirst) {
         usedParaIdx.add(oIdx);
-        pushPara(p);
-        insertedAboveThis = true;
-        if (tbl.id === firstTableId) hasTopContent = true;
+        slotParas.push(p);
       }
     });
+
+    const insertedAboveThis = emitSlot(slotParas, slotImages);
+    if (insertedAboveThis && tbl.id === firstTableId) hasTopContent = true;
 
     elements.push({
       kind: "table",
@@ -335,14 +391,9 @@ function assembleLockedGridPage(
     });
   });
 
-  imageBoxes.forEach((im, iIdx) => {
-    if (!usedImgIdx.has(iIdx)) pushImage(im);
-  });
-  outside.forEach((p, oIdx) => {
-    if (!usedParaIdx.has(oIdx) && p.text) {
-      pushPara(p);
-    }
-  });
+  const tailImages = imageBoxes.filter((_, iIdx) => !usedImgIdx.has(iIdx));
+  const tailParas = outside.filter((p, oIdx) => !usedParaIdx.has(oIdx) && Boolean(p.text));
+  emitSlot(tailParas, tailImages);
 
   const finalMargins = marginsMm ? { ...marginsMm } : { top: 12, right: 12, bottom: 12, left: 12 };
   if (hasTopContent) {
