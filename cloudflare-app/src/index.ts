@@ -43,6 +43,7 @@ interface AnalyzeRequestBody {
   mimeType?: string;
   pageIndex?: number;
   mode?: "ai_only" | "fill_grid";
+  excludeSecurityMeta?: boolean;
   margins_mm?: MarginsInput;
   lockedTables?: LockedTableInput[];
 }
@@ -64,6 +65,7 @@ const SYSTEM_PROMPT = `당신은 스캔된 한국어/영문 문서 이미지를 
       "underline": false,
       "h_align": "left" | "center" | "right",
       "color_hex": "000000",
+      "border_bottom_hex": null | "CCCCCC",
       "space_before_pt": 0,
       "space_after_pt": 4
     },
@@ -132,7 +134,8 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
       "bold": false,
       "underline": false,
       "h_align": "left" | "center" | "right",
-      "color_hex": "000000"
+      "color_hex": "000000",
+      "border_bottom_hex": null | "CCCCCC"
     }
   ],
   "image_boxes": [
@@ -218,6 +221,7 @@ interface OutsideParaInput {
   underline?: boolean;
   h_align?: "left" | "center" | "right";
   color_hex?: string;
+  border_bottom_hex?: string | null;
 }
 
 interface ImageBoxInput {
@@ -275,6 +279,7 @@ function assembleLockedGridPage(
       underline: Boolean(p.underline),
       h_align: p.h_align || "left",
       color_hex: p.color_hex || "000000",
+      border_bottom_hex: p.border_bottom_hex || null,
       space_before_pt: 2,
       space_after_pt: 2,
     };
@@ -520,9 +525,14 @@ export default {
           }))
         : null;
 
+      const excludeMeta = body.excludeSecurityMeta !== false;
+      const metaExclusionNote = excludeMeta
+        ? "\n[제외 규칙] 문서확인번호, 시점확인/진본 스탬프, 쪽수(1/1), QR코드, 2D 진위확인 바코드, 전자발급 진위확인 안내 문구(예: '◆ 본 증명서는 인터넷으로 발급되었으며...')는 출력하지 말고 제외하세요."
+        : "";
+
       const userPrompt = isFillGrid
-        ? `확정된 표 격자(lockedTables)의 각 셀 key와 좌표(bbox_pct)는 다음과 같습니다. 모든 key를 빠짐없이 확인해 cell_fills와 표 바깥 문구(outside_paragraphs)만 JSON으로 출력하세요:\n${JSON.stringify(manifest)}`
-        : `이 스캔 문서 페이지(pageIndex=${body.pageIndex ?? 0})의 레이아웃, 병합 셀, 줄별 폰트 크기/굵기/밑줄/정렬/여백, 테두리를 정밀하게 JSON으로 추출하세요.`;
+        ? `확정된 표 격자(lockedTables)의 각 셀 key와 좌표(bbox_pct)는 다음과 같습니다. 모든 key를 빠짐없이 확인해 cell_fills와 표 바깥 문구(outside_paragraphs)만 JSON으로 출력하세요. 문단 아래에 가로 구분선이 있으면 border_bottom_hex에 6자리 HEX를 넣으세요.${metaExclusionNote}\n${JSON.stringify(manifest)}`
+        : `이 스캔 문서 페이지(pageIndex=${body.pageIndex ?? 0})의 레이아웃, 병합 셀, 줄별 폰트 크기/굵기/밑줄/정렬/여백, 테두리, 문단 하단 구분선(border_bottom_hex)을 정밀하게 JSON으로 추출하세요.${metaExclusionNote}`;
 
       const started = Date.now();
       try {

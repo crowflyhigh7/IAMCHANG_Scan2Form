@@ -222,6 +222,32 @@
       border-radius: 2px;
     }
     .cell-line:focus { background: #e0f2fe; box-shadow: 0 0 0 1px #0284c7; }
+    .elem-wrap { position: relative; }
+    .elem-del {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      opacity: 0;
+      background: rgba(239, 68, 68, 0.9);
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+      font-size: 11px;
+      padding: 2px 6px;
+      cursor: pointer;
+      z-index: 10;
+      transition: opacity 0.15s;
+    }
+    .elem-wrap:hover .elem-del { opacity: 1; }
+    .preview-inner { position: relative; display: inline-block; user-select: none; }
+    .crop-box {
+      position: absolute;
+      border: 2px dashed #38bdf8;
+      background: rgba(56, 189, 248, 0.18);
+      pointer-events: none;
+      display: none;
+    }
+    .crop-active { cursor: crosshair !important; }
     .toast {
       position: fixed;
       bottom: 20px;
@@ -285,6 +311,10 @@
               <option value="1.5">표준 (1.5x)</option>
             </select>
           </label>
+          <label class="opt" style="flex-direction:row;align-items:center;gap:6px;padding-top:16px;color:var(--text);cursor:pointer;">
+            <input type="checkbox" id="excludeMetaCheck" checked />
+            보안·발급 요소 제외
+          </label>
           <button class="primary" id="step1GridBtn" disabled>1단계: 테두리·격자 추출 (무료)</button>
           <button id="aiOnlyBtn" disabled title="표 테두리가 없는 자유 양식용">AI 전체 분석</button>
         </div>
@@ -329,11 +359,17 @@
         <div class="pane">
           <div class="pane-header">
             <span>원본 스캔 이미지</span>
-            <span style="color: var(--muted); font-weight: 400;">좌측 검수</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="cropModeBtn" style="font-size:0.78rem;padding:3px 8px;">영역 선택 (크롭)</button>
+              <button id="cropResetBtn" style="font-size:0.78rem;padding:3px 8px;display:none;">전체 복원</button>
+            </div>
           </div>
           <div class="pane-body">
             <div class="preview-wrap">
-              <img id="previewImg" alt="원본 스캔 미리보기" />
+              <div class="preview-inner" id="previewInner">
+                <img id="previewImg" alt="원본 스캔 미리보기" draggable="false" />
+                <div class="crop-box" id="cropBox"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -381,13 +417,21 @@
     const apiKeyInput = document.getElementById("apiKeyInput");
     const toastEl = document.getElementById("toast");
 
+    const excludeMetaCheck = document.getElementById("excludeMetaCheck");
+    const cropModeBtn = document.getElementById("cropModeBtn");
+    const cropResetBtn = document.getElementById("cropResetBtn");
+    const previewInner = document.getElementById("previewInner");
+    const cropBox = document.getElementById("cropBox");
+
     let selectedFile = null;
+    let originalPageImages = [];
     let pageImages = [];
     let pagesIR = [];
     let currentPageIdx = 0;
     let zoomPct = 100;
     let hasServerKey = false;
     let isGridLockedPendingFill = false;
+    let isCropMode = false;
 
     apiKeyInput.value = localStorage.getItem("scan2form_gemini_key") || "";
 
@@ -677,9 +721,46 @@
 
       const tables = [];
       regions.forEach((reg, idx) => {
+        const rw = reg.rx2 - reg.rx1;
+        const rh = reg.ry2 - reg.ry1;
+        // Reject 2D barcode / QR high-frequency noise and high-chroma photo/seal frames
+        let sTotal = 0, sInk = 0, sTrans = 0, sColor = 0;
+        const stepY = Math.max(2, Math.floor(rh / 28));
+        const stepX = Math.max(2, Math.floor(rw / 40));
+        for (let yy = reg.ry1 + 4; yy < reg.ry2 - 4; yy += stepY) {
+          let prev = 0;
+          for (let xx = reg.rx1 + 4; xx < reg.rx2 - 4; xx += stepX) {
+            const pos = yy * w + xx;
+            const cur = ink[pos];
+            sTotal++;
+            if (cur) sInk++;
+            if (cur !== prev) sTrans++;
+            prev = cur;
+            const p4 = pos * 4;
+            if (Math.max(rgba[p4], rgba[p4 + 1], rgba[p4 + 2]) - Math.min(rgba[p4], rgba[p4 + 1], rgba[p4 + 2]) > 36) {
+              sColor++;
+            }
+          }
+        }
+        const inkRatio = sTotal ? sInk / sTotal : 0;
+        const transRate = sTotal ? sTrans / sTotal : 0;
+        const colorRatio = sTotal ? sColor / sTotal : 0;
+        if (inkRatio > 0.24 && transRate > 0.13) return; // 2D barcode / QR pattern
+
         const rowEdges = cluster1D(reg.group.filter((g) => g.isH).map((g) => g.ref.y), tol);
-        const colEdges = cluster1D(reg.group.filter((g) => !g.isH).map((g) => g.ref.x), tol);
-        if (rowEdges.length < 2 || colEdges.length < 2) return;
+        const colTol = Math.max(tol, Math.round(rw * 0.014)); // ~2.5mm Column Snapping
+        let colEdges = cluster1D(reg.group.filter((g) => !g.isH).map((g) => g.ref.x), colTol);
+        if (rowEdges.length < 2) return;
+
+        // Support open-sided tables (no leftmost or rightmost vertical border)
+        if (!colEdges.length) {
+          colEdges = [reg.rx1, reg.rx2];
+        } else {
+          if (reg.rx1 < colEdges[0] - colTol) colEdges.unshift(reg.rx1);
+          if (reg.rx2 > colEdges[colEdges.length - 1] + colTol) colEdges.push(reg.rx2);
+        }
+        if (colEdges.length < 2) return;
+        if (colorRatio > 0.35 && rowEdges.length <= 4 && colEdges.length <= 4) return; // Photo/seal frame
 
         const nRows = rowEdges.length - 1;
         const nCols = colEdges.length - 1;
@@ -728,21 +809,27 @@
               right: hasSegInk(vMask, cx2, cy1 + 4, cx2, cy2 - 4) ? "thin" : "none",
             };
 
-            // Sample cell background color
-            let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+            // Sample cell background color (ignore high-chroma photo/stamp pixels)
+            let sumR = 0, sumG = 0, sumB = 0, cnt = 0, chromaCnt = 0, totalSample = 0;
             const stepY = Math.max(2, Math.floor((cy2 - cy1) / 14));
             const stepX = Math.max(2, Math.floor((cx2 - cx1) / 14));
             for (let sy = cy1 + 5; sy < cy2 - 5; sy += stepY) {
               for (let sx = cx1 + 5; sx < cx2 - 5; sx += stepX) {
                 const pos = sy * w + sx;
+                const p4 = pos * 4;
+                totalSample++;
+                const rC = rgba[p4], gC = rgba[p4 + 1], bC = rgba[p4 + 2];
+                if (Math.max(rC, gC, bC) - Math.min(rC, gC, bC) > 28) {
+                  chromaCnt++;
+                  continue;
+                }
                 if (!ink[pos]) {
-                  const p4 = pos * 4;
-                  sumR += rgba[p4]; sumG += rgba[p4 + 1]; sumB += rgba[p4 + 2]; cnt++;
+                  sumR += rC; sumG += gC; sumB += bC; cnt++;
                 }
               }
             }
             let bgHex = null;
-            if (cnt > 8) {
+            if (cnt > 8 && (!totalSample || chromaCnt / totalSample < 0.25)) {
               const avgR = Math.round(sumR / cnt), avgG = Math.round(sumG / cnt), avgB = Math.round(sumB / cnt);
               if (avgR < 238 || avgG < 238 || avgB < 238) {
                 bgHex = [avgR, avgG, avgB].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -810,7 +897,9 @@
         if (reloadImages || !pageImages.length) {
           workspace.classList.remove("visible");
           const scale = Number(document.getElementById("scaleSelect").value);
-          pageImages = await fileToPageDataUrls(selectedFile, scale);
+          originalPageImages = await fileToPageDataUrls(selectedFile, scale);
+          pageImages = [...originalPageImages];
+          cropResetBtn.style.display = "none";
         }
         const sensitivity = sensitivitySelect.value;
         pagesIR = [];
@@ -886,6 +975,7 @@
               mimeType,
               pageIndex: i,
               mode: lockedTables.length ? "fill_grid" : "ai_only",
+              excludeSecurityMeta: excludeMetaCheck.checked,
               margins_mm: pagesIR[i]?.margins_mm,
               lockedTables: lockedTables.length ? lockedTables : undefined,
             }),
@@ -928,7 +1018,9 @@
 
       try {
         const scale = Number(document.getElementById("scaleSelect").value);
-        pageImages = await fileToPageDataUrls(selectedFile, scale);
+        originalPageImages = await fileToPageDataUrls(selectedFile, scale);
+        pageImages = [...originalPageImages];
+        cropResetBtn.style.display = "none";
         pagesIR = [];
         const headers = { "Content-Type": "application/json" };
         if (clientKey) headers["X-Gemini-Api-Key"] = clientKey;
@@ -941,7 +1033,13 @@
           const res = await fetch("/api/analyze", {
             method: "POST",
             headers,
-            body: JSON.stringify({ imageBase64: base64, mimeType, pageIndex: i, mode: "ai_only" }),
+            body: JSON.stringify({
+              imageBase64: base64,
+              mimeType,
+              pageIndex: i,
+              mode: "ai_only",
+              excludeSecurityMeta: excludeMetaCheck.checked,
+            }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "분석 실패");
@@ -1035,7 +1133,25 @@
       const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
       docSheet.style.padding = `${Math.round((m.top || 12) * pxPerMm)}px ${Math.round((m.right || 12) * pxPerMm)}px ${Math.round((m.bottom || 12) * pxPerMm)}px ${Math.round((m.left || 12) * pxPerMm)}px`;
 
-      for (const elem of (page.elements || [])) {
+      const wrapElem = (elNode, elemIdx) => {
+        const wrap = document.createElement("div");
+        wrap.className = "elem-wrap";
+        const delBtn = document.createElement("button");
+        delBtn.className = "elem-del";
+        delBtn.textContent = "✕ 제외";
+        delBtn.title = "이 블록을 결과에서 제외";
+        delBtn.addEventListener("click", () => {
+          page.elements.splice(elemIdx, 1);
+          renderPage(idx);
+        });
+        wrap.appendChild(delBtn);
+        wrap.appendChild(elNode);
+        docSheet.appendChild(wrap);
+      };
+
+      const elements = page.elements || [];
+      for (let elemIdx = 0; elemIdx < elements.length; elemIdx++) {
+        const elem = elements[elemIdx];
         if (elem.kind === "split_row" && elem.image) {
           const cropped = await cropImageFromDataUrl(pageImages[idx], elem.image.bbox_pct);
           elem.image._croppedDataUrl = cropped.dataUrl;
@@ -1090,7 +1206,7 @@
             rowDiv.appendChild(imgCol);
             rowDiv.appendChild(textCol);
           }
-          docSheet.appendChild(rowDiv);
+          wrapElem(rowDiv, elemIdx);
           textareas.forEach((ta) => { ta.style.height = `${ta.scrollHeight}px`; });
         } else if (elem.kind === "image" && Array.isArray(elem.bbox_pct)) {
           const cropped = await cropImageFromDataUrl(pageImages[idx], elem.bbox_pct);
@@ -1105,7 +1221,7 @@
           imgEl.style.height = "auto";
           imgEl.style.borderRadius = "2px";
           wrap.appendChild(imgEl);
-          docSheet.appendChild(wrap);
+          wrapElem(wrap, elemIdx);
         } else if (elem.kind === "paragraph") {
           const ta = document.createElement("textarea");
           ta.className = "editable-para";
@@ -1117,12 +1233,16 @@
           ta.style.textDecoration = elem.underline ? "underline" : "none";
           ta.style.textAlign = elem.h_align || "left";
           ta.style.color = `#${elem.color_hex || "111827"}`;
+          if (elem.border_bottom_hex) {
+            ta.style.borderBottom = `1.5px solid #${elem.border_bottom_hex}`;
+            ta.style.paddingBottom = "6px";
+          }
           ta.addEventListener("input", () => {
             elem.text = ta.value;
             ta.style.height = "auto";
             ta.style.height = `${ta.scrollHeight}px`;
           });
-          docSheet.appendChild(ta);
+          wrapElem(ta, elemIdx);
           ta.style.height = `${ta.scrollHeight}px`;
         } else if (elem.kind === "table") {
           const table = document.createElement("table");
@@ -1198,11 +1318,81 @@
             }
             table.appendChild(tr);
           }
-          docSheet.appendChild(table);
+          wrapElem(table, elemIdx);
         }
       }
       applyZoom();
     }
+
+    // ROI Crop on Left Scan Image
+    let cropStart = null;
+    cropModeBtn.addEventListener("click", () => {
+      isCropMode = !isCropMode;
+      cropModeBtn.textContent = isCropMode ? "크롭 취소" : "영역 선택 (크롭)";
+      previewInner.classList.toggle("crop-active", isCropMode);
+      cropBox.style.display = "none";
+    });
+
+    previewInner.addEventListener("mousedown", (e) => {
+      if (!isCropMode) return;
+      const rect = previewImg.getBoundingClientRect();
+      cropStart = {
+        x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
+        y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+        rect,
+      };
+      cropBox.style.left = `${cropStart.x}px`;
+      cropBox.style.top = `${cropStart.y}px`;
+      cropBox.style.width = "0px";
+      cropBox.style.height = "0px";
+      cropBox.style.display = "block";
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!isCropMode || !cropStart) return;
+      const rect = previewImg.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+      const x = Math.min(cropStart.x, curX);
+      const y = Math.min(cropStart.y, curY);
+      const w = Math.abs(curX - cropStart.x);
+      const h = Math.abs(curY - cropStart.y);
+      cropBox.style.left = `${x}px`;
+      cropBox.style.top = `${y}px`;
+      cropBox.style.width = `${w}px`;
+      cropBox.style.height = `${h}px`;
+    });
+
+    window.addEventListener("mouseup", async (e) => {
+      if (!isCropMode || !cropStart) return;
+      const rect = previewImg.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+      const x1Pct = (Math.min(cropStart.x, curX) / rect.width) * 100;
+      const y1Pct = (Math.min(cropStart.y, curY) / rect.height) * 100;
+      const x2Pct = (Math.max(cropStart.x, curX) / rect.width) * 100;
+      const y2Pct = (Math.max(cropStart.y, curY) / rect.height) * 100;
+      cropStart = null;
+      cropBox.style.display = "none";
+      isCropMode = false;
+      cropModeBtn.textContent = "영역 선택 (크롭)";
+      previewInner.classList.remove("crop-active");
+
+      if (x2Pct - x1Pct < 5 || y2Pct - y1Pct < 5) return;
+      const cropped = await cropImageFromDataUrl(pageImages[currentPageIdx], [x1Pct, y1Pct, x2Pct, y2Pct]);
+      pageImages[currentPageIdx] = cropped.dataUrl;
+      cropResetBtn.style.display = "";
+      await runStep1GridExtraction(false);
+      showToast("선택한 영역만 잘라내어 격자를 다시 추출했습니다.");
+    });
+
+    cropResetBtn.addEventListener("click", async () => {
+      if (!originalPageImages[currentPageIdx]) return;
+      pageImages[currentPageIdx] = originalPageImages[currentPageIdx];
+      cropResetBtn.style.display = "none";
+      await runStep1GridExtraction(false);
+      showToast("원본 전체 이미지로 복원했습니다.");
+    });
 
     pageSelect.addEventListener("change", () => renderPage(Number(pageSelect.value)));
 
@@ -1270,6 +1460,13 @@
             color: { argb: `FF${p.color_hex || "000000"}` },
           };
           cell.alignment = { horizontal: p.h_align || "left", vertical: "middle", wrapText: true };
+          if (p.border_bottom_hex) {
+            for (let cc = 1; cc <= baseColWidths.length; cc++) {
+              ws.getCell(curRow, cc).border = {
+                bottom: { style: "thin", color: { argb: `FF${p.border_bottom_hex}` } },
+              };
+            }
+          }
           ws.getRow(curRow).height = Math.max(20, (p.font_size_pt || 11) * 1.8);
           curRow += 1;
         };
@@ -1399,7 +1596,25 @@
         const usableTwips = Math.round((usableMm / 25.4) * 1440);
         const children = [];
 
-        for (const elem of (page.elements || [])) {
+        const wrapElem = (elNode, elemIdx) => {
+        const wrap = document.createElement("div");
+        wrap.className = "elem-wrap";
+        const delBtn = document.createElement("button");
+        delBtn.className = "elem-del";
+        delBtn.textContent = "✕ 제외";
+        delBtn.title = "이 블록을 결과에서 제외";
+        delBtn.addEventListener("click", () => {
+          page.elements.splice(elemIdx, 1);
+          renderPage(idx);
+        });
+        wrap.appendChild(delBtn);
+        wrap.appendChild(elNode);
+        docSheet.appendChild(wrap);
+      };
+
+      const elements = page.elements || [];
+      for (let elemIdx = 0; elemIdx < elements.length; elemIdx++) {
+        const elem = elements[elemIdx];
           if (elem.kind === "split_row" && elem.image) {
             const cropped = elem.image._croppedDataUrl
               ? { dataUrl: elem.image._croppedDataUrl, width: elem.image._croppedW || 100, height: elem.image._croppedH || 120 }
@@ -1475,6 +1690,9 @@
               new D.Paragraph({
                 alignment: docxAlign(elem.h_align),
                 spacing: { before: (elem.space_before_pt || 0) * 20, after: (elem.space_after_pt || 4) * 20 },
+                border: elem.border_bottom_hex
+                  ? { bottom: { style: D.BorderStyle.SINGLE, size: 6, color: elem.border_bottom_hex } }
+                  : undefined,
                 children: [
                   new D.TextRun({
                     text: elem.text || "",
