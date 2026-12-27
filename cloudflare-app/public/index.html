@@ -965,6 +965,7 @@
         pageSelect.appendChild(opt);
       });
       renderPage(0);
+      applyZoom();
     }
 
     function borderCss(style) {
@@ -1085,12 +1086,14 @@
 
     function applyZoom() {
       const scale = zoomPct / 100;
-      previewImg.style.transform = `scale(${scale})`;
-      docSheet.style.transform = syncZoomCheck.checked ? `scale(${scale})` : "none";
+      previewImg.style.transform = "none";
+      previewImg.style.zoom = String(scale);
+      docSheet.style.transform = "none";
+      docSheet.style.zoom = syncZoomCheck.checked ? String(scale) : "1";
       zoomResetBtn.textContent = `${zoomPct}%`;
     }
-    document.getElementById("zoomInBtn").addEventListener("click", () => { zoomPct = Math.min(200, zoomPct + 20); applyZoom(); });
-    document.getElementById("zoomOutBtn").addEventListener("click", () => { zoomPct = Math.max(60, zoomPct - 20); applyZoom(); });
+    document.getElementById("zoomInBtn").addEventListener("click", () => { zoomPct = Math.min(200, zoomPct + 10); applyZoom(); });
+    document.getElementById("zoomOutBtn").addEventListener("click", () => { zoomPct = Math.max(40, zoomPct - 10); applyZoom(); });
     zoomResetBtn.addEventListener("click", () => { zoomPct = 100; applyZoom(); });
     syncZoomCheck.addEventListener("change", applyZoom);
 
