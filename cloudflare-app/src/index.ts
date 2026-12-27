@@ -354,35 +354,115 @@ function assembleLockedGridPage(
 
   const usedParaIdx = new Set<number>();
   const usedImgIdx = new Set<number>();
-  const cellImageMap = new Map<string, { bbox_pct: [number, number, number, number]; width_mm: number }>();
+  type CollapseBox = {
+    minR: number;
+    maxR: number;
+    minC: number;
+    maxC: number;
+    image: { bbox_pct: [number, number, number, number]; width_mm: number };
+  };
+  const tableCollapses = new Map<string, CollapseBox[]>();
 
   imageBoxes.forEach((im, iIdx) => {
     if (!Array.isArray(im.bbox_pct) || im.bbox_pct.length !== 4) return;
-    const cx = (Number(im.bbox_pct[0]) + Number(im.bbox_pct[2])) * 0.5;
-    const cy = (Number(im.bbox_pct[1]) + Number(im.bbox_pct[3])) * 0.5;
+    const [ix1, iy1, ix2, iy2] = im.bbox_pct.map(Number);
+    const cx = (ix1 + ix2) * 0.5;
+    const cy = (iy1 + iy2) * 0.5;
+
     for (const tbl of lockedTables) {
-      let matchedCell = false;
-      for (const c of tbl.cells) {
-        if (!Array.isArray(c.bbox_pct) || c.bbox_pct.length !== 4) continue;
+      const matchingCells = tbl.cells.filter((c) => {
+        if (!Array.isArray(c.bbox_pct) || c.bbox_pct.length !== 4) return false;
         const [bx1, by1, bx2, by2] = c.bbox_pct.map(Number);
-        if (bx2 - bx1 < 4 || by2 - by1 < 4) continue;
-        if (cx < bx1 - 1.5 || cx > bx2 + 1.5 || cy < by1 - 1.5 || cy > by2 + 1.5) continue;
-        const existingLines = fills[c.key]?.lines || [];
-        const isEmptyText = existingLines.every((ln) => !ln.text || !ln.text.trim());
-        if (!isEmptyText || cellImageMap.has(c.key)) continue;
-        cellImageMap.set(c.key, {
+        const cellArea = Math.max(0.01, (bx2 - bx1) * (by2 - by1));
+        const interW = Math.max(0, Math.min(ix2, bx2) - Math.max(ix1, bx1));
+        const interH = Math.max(0, Math.min(iy2, by2) - Math.max(iy1, by1));
+        const overlaps20 = interW * interH >= 0.2 * cellArea;
+        const containsCenter = cx >= bx1 - 1.5 && cx <= bx2 + 1.5 && cy >= by1 - 1.5 && cy <= by2 + 1.5;
+        return overlaps20 || containsCenter;
+      });
+      if (!matchingCells.length) continue;
+
+      const minR = Math.min(...matchingCells.map((c) => c.row));
+      const maxR = Math.max(...matchingCells.map((c) => c.row + (c.rowspan || 1) - 1));
+      const minC = Math.min(...matchingCells.map((c) => c.col));
+      const maxC = Math.max(...matchingCells.map((c) => c.col + (c.colspan || 1) - 1));
+
+      const existingCollapses = tableCollapses.get(tbl.id) || [];
+      const intersectsCollapse = existingCollapses.some(
+        (cb) => !(maxR < cb.minR || minR > cb.maxR || maxC < cb.minC || minC > cb.maxC),
+      );
+      if (intersectsCollapse) continue;
+
+      const regionCells = tbl.cells.filter((c) => {
+        const cr2 = c.row + (c.rowspan || 1) - 1;
+        const cc2 = c.col + (c.colspan || 1) - 1;
+        return !(cr2 < minR || c.row > maxR || cc2 < minC || c.col > maxC);
+      });
+      const allEmpty = regionCells.every((c) => {
+        const lines = fills[c.key]?.lines || [];
+        return lines.every((ln) => !ln.text || !ln.text.trim());
+      });
+      if (!allEmpty) continue;
+
+      existingCollapses.push({
+        minR,
+        maxR,
+        minC,
+        maxC,
+        image: {
           bbox_pct: im.bbox_pct,
-          width_mm: Math.max(10, Math.round(((Number(im.bbox_pct[2]) - Number(im.bbox_pct[0])) / 100) * pageWmm)),
-        });
-        usedImgIdx.add(iIdx);
-        matchedCell = true;
-        break;
-      }
-      if (matchedCell) break;
+          width_mm: Math.max(10, Math.round(((ix2 - ix1) / 100) * pageWmm)),
+        },
+      });
+      tableCollapses.set(tbl.id, existingCollapses);
+      usedImgIdx.add(iIdx);
+      break;
     }
   });
 
   lockedTables.forEach((tbl, tIdx) => {
+    const collapses = tableCollapses.get(tbl.id) || [];
+    if (tIdx === 0) {
+      const topWideEmpty = tbl.cells.find((c) => {
+        if (c.row !== 0 || !Array.isArray(c.bbox_pct) || c.bbox_pct.length !== 4) return false;
+        if (Number(c.bbox_pct[2]) - Number(c.bbox_pct[0]) < 40) return false;
+        const cr2 = c.row + (c.rowspan || 1) - 1;
+        const cc2 = c.col + (c.colspan || 1) - 1;
+        const inCollapse = collapses.some(
+          (cb) => !(cr2 < cb.minR || c.row > cb.maxR || cc2 < cb.minC || c.col > cb.maxC),
+        );
+        if (inCollapse) return false;
+        const existingLines = fills[c.key]?.lines || [];
+        return existingLines.every((ln) => !ln.text || !ln.text.trim());
+      });
+      if (topWideEmpty && Array.isArray(topWideEmpty.bbox_pct)) {
+        const [ , cy1, , cy2 ] = topWideEmpty.bbox_pct.map(Number);
+        const insideParas: OutsideParaInput[] = [];
+        outside.forEach((p, oIdx) => {
+          if (usedParaIdx.has(oIdx) || !p.text || typeof p.y_pct !== "number") return;
+          if (p.y_pct >= cy1 - 1.5 && p.y_pct <= cy2 + 1.5) {
+            usedParaIdx.add(oIdx);
+            insideParas.push(p);
+          }
+        });
+        if (insideParas.length) {
+          insideParas.sort((a, b) => (a.y_pct ?? 0) - (b.y_pct ?? 0));
+          fills[topWideEmpty.key] = {
+            v_align: "center",
+            lines: insideParas.map((p, idx) => ({
+              text: p.text || "",
+              font_size_pt: p.font_size_pt || 11,
+              bold: Boolean(p.bold),
+              underline: Boolean(p.underline),
+              h_align: p.h_align || "center",
+              color_hex: p.color_hex || "000000",
+              space_before_pt: idx > 0 ? 4 : 0,
+            })),
+          };
+        }
+      }
+    }
+
     const slotImages: ImageBoxInput[] = [];
     const slotParas: OutsideParaInput[] = [];
 
@@ -413,6 +493,40 @@ function assembleLockedGridPage(
     const insertedAboveThis = emitSlot(slotParas, slotImages);
     if (insertedAboveThis && tbl.id === firstTableId) hasTopContent = true;
 
+    const finalCells: unknown[] = [];
+    tbl.cells.forEach((c) => {
+      const cr2 = c.row + (c.rowspan || 1) - 1;
+      const cc2 = c.col + (c.colspan || 1) - 1;
+      const inCollapse = collapses.some(
+        (cb) => !(cr2 < cb.minR || c.row > cb.maxR || cc2 < cb.minC || c.col > cb.maxC),
+      );
+      if (inCollapse) return;
+      const cf = fills[c.key] || {};
+      finalCells.push({
+        row: c.row,
+        col: c.col,
+        rowspan: c.rowspan,
+        colspan: c.colspan,
+        bg_color_hex: c.bg_color_hex,
+        v_align: cf.v_align || "center",
+        borders: c.borders,
+        lines: Array.isArray(cf.lines) ? cf.lines : [],
+      });
+    });
+    collapses.forEach((cb) => {
+      finalCells.push({
+        row: cb.minR,
+        col: cb.minC,
+        rowspan: cb.maxR - cb.minR + 1,
+        colspan: cb.maxC - cb.minC + 1,
+        bg_color_hex: null,
+        v_align: "center",
+        borders: { top: "thin", bottom: "thin", left: "thin", right: "thin" },
+        lines: [],
+        image: cb.image,
+      });
+    });
+
     elements.push({
       kind: "table",
       id: tbl.id,
@@ -420,20 +534,7 @@ function assembleLockedGridPage(
       space_before_mm: insertedAboveThis ? 2 : (tbl.space_before_mm || 0),
       col_widths_pct: tbl.col_widths_pct,
       row_heights_mm: tbl.row_heights_mm,
-      cells: tbl.cells.map((c) => {
-        const cf = fills[c.key] || {};
-        return {
-          row: c.row,
-          col: c.col,
-          rowspan: c.rowspan,
-          colspan: c.colspan,
-          bg_color_hex: c.bg_color_hex,
-          v_align: cf.v_align || "center",
-          borders: c.borders,
-          lines: Array.isArray(cf.lines) ? cf.lines : [],
-          ...(cellImageMap.has(c.key) ? { image: cellImageMap.get(c.key) } : {}),
-        };
-      }),
+      cells: finalCells,
     });
   });
 

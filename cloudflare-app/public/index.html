@@ -704,11 +704,13 @@
         }
       }
 
-      // Group standalone wide horizontal rule pairs into open-sided boxes (e.g., 유의사항)
+      // Group unmatched wide horizontal rule pairs into open-sided boxes (e.g., 유의사항)
       const rowTolPre = Math.max(12, Math.round(h * 0.012));
-      const sortedLoneH = [...loneHRaw].sort((a, b) => a.y - b.y);
+      const wideUnmatchedH = hSegs
+        .filter((s) => (s.x2 - s.x1 + 1) >= Math.floor(w * 0.55) && !regions.some((r) => s.y >= r.ry1 - 8 && s.y <= r.ry2 + 8))
+        .sort((a, b) => a.y - b.y);
       const loneClusters = [];
-      sortedLoneH.forEach((s) => {
+      wideUnmatchedH.forEach((s) => {
         const last = loneClusters[loneClusters.length - 1];
         if (last && s.y - last.y <= rowTolPre && Math.abs(s.x1 - last.x1) <= 28 && Math.abs(s.x2 - last.x2) <= 28) {
           last.y = Math.round((last.y + s.y) / 2);
@@ -1690,8 +1692,8 @@
             estMm += lineCount * 6;
           }
         }
-        const targetMm = isLand ? 196 : 283;
-        const vScale = estMm > targetMm ? Math.max(0.72, targetMm / estMm) : 1;
+        const targetMm = isLand ? 180 : 268;
+        const vScale = estMm > targetMm ? Math.max(0.68, targetMm / estMm) : 1;
         const pageWmm = isLand ? 297 : 210;
         const usableMm = Math.max(100, pageWmm - (m.left || 12) - (m.right || 12));
         const usableTwips = Math.round((usableMm / 25.4) * 1440);
