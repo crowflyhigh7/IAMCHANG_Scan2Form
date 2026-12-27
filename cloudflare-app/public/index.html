@@ -1287,7 +1287,13 @@
             for (let c = 0; c < nCols; c++) {
               if (occupied.has(`${r}:${c}`)) continue;
               const cell = cellMap.get(`${r}:${c}`);
-              if (!cell) continue;
+              if (!cell) {
+                occupied.add(`${r}:${c}`);
+                const td = document.createElement("td");
+                td.style.border = "none";
+                tr.appendChild(td);
+                continue;
+              }
               const rs = cell.rowspan || 1;
               const cs = cell.colspan || 1;
               for (let rr = r; rr < r + rs; rr++) {
@@ -1598,6 +1604,24 @@
         const page = pagesIR[pIdx];
         const isLand = page.orientation === "landscape";
         const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
+        const mTop = m.top || 12;
+        const mBottom = m.bottom || 12;
+        let estMm = mTop + mBottom;
+        for (const elem of (page.elements || [])) {
+          if (elem.kind === "table") {
+            estMm += (elem.row_heights_mm || []).reduce((a, b) => a + (b || 10), 0);
+            if (elem.space_before_mm > 4) estMm += elem.space_before_mm * 0.4;
+          } else if (elem.kind === "split_row") {
+            estMm += 24;
+          } else if (elem.kind === "image") {
+            estMm += 22;
+          } else if (elem.kind === "paragraph") {
+            const lineCount = Math.max(1, String(elem.text || "").split("\n").length);
+            estMm += lineCount * 6;
+          }
+        }
+        const targetMm = isLand ? 196 : 283;
+        const vScale = estMm > targetMm ? Math.max(0.72, targetMm / estMm) : 1;
         const pageWmm = isLand ? 297 : 210;
         const usableMm = Math.max(100, pageWmm - (m.left || 12) - (m.right || 12));
         const usableTwips = Math.round((usableMm / 25.4) * 1440);
@@ -1764,7 +1788,23 @@
               for (let c = 0; c < nCols; c++) {
                 if (occupied.has(`${r}:${c}`)) continue;
                 const tc = cellMap.get(`${r}:${c}`);
-                if (!tc) continue;
+                if (!tc) {
+                  occupied.add(`${r}:${c}`);
+                  rowCells.push(
+                    new D.TableCell({
+                      width: { size: colTwips[c] || 300, type: D.WidthType.DXA },
+                      margins: { top: 20, bottom: 20, left: 40, right: 40 },
+                      borders: {
+                        top: docxBorder("none"),
+                        bottom: docxBorder("none"),
+                        left: docxBorder("none"),
+                        right: docxBorder("none"),
+                      },
+                      children: [new D.Paragraph({})],
+                    }),
+                  );
+                  continue;
+                }
                 const rs = tc.rowspan || 1;
                 const cs = tc.colspan || 1;
                 for (let rr = r; rr < r + rs; rr++) {
@@ -1804,7 +1844,12 @@
                     rowSpan: rs,
                     columnSpan: cs,
                     width: { size: cellTwips, type: D.WidthType.DXA },
-                    margins: { top: 40, bottom: 40, left: 55, right: 55 },
+                    margins: {
+                      top: Math.max(20, Math.round(40 * vScale)),
+                      bottom: Math.max(20, Math.round(40 * vScale)),
+                      left: 55,
+                      right: 55,
+                    },
                     verticalAlign: vAlignMap[tc.v_align] || D.VerticalAlign.CENTER,
                     shading: tc.bg_color_hex ? { fill: tc.bg_color_hex } : undefined,
                     borders: {
@@ -1820,7 +1865,7 @@
               rows.push(
                 new D.TableRow({
                   height: {
-                    value: Math.max(300, Math.round(((rowHeights[r] || 10) / 25.4) * 1440)),
+                    value: Math.max(240, Math.round((((rowHeights[r] || 10) * vScale) / 25.4) * 1440)),
                     rule: D.HeightRule.ATLEAST,
                   },
                   children: rowCells,
@@ -1849,9 +1894,9 @@
                 orientation: isLand ? D.PageOrientation.LANDSCAPE : D.PageOrientation.PORTRAIT,
               },
               margin: {
-                top: Math.round(((m.top || 12) / 25.4) * 1440),
+                top: Math.round(((vScale < 1 ? Math.max(7, mTop * vScale) : mTop) / 25.4) * 1440),
                 right: Math.round(((m.right || 12) / 25.4) * 1440),
-                bottom: Math.round(((m.bottom || 12) / 25.4) * 1440),
+                bottom: Math.round(((vScale < 1 ? Math.max(7, mBottom * vScale) : mBottom) / 25.4) * 1440),
                 left: Math.round(((m.left || 12) / 25.4) * 1440),
               },
             },

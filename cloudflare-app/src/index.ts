@@ -359,7 +359,14 @@ function assembleLockedGridPage(
 
     imageBoxes.forEach((im, iIdx) => {
       if (usedImgIdx.has(iIdx)) return;
-      if (im.before_table_id === tbl.id || (!im.before_table_id && tIdx === 0)) {
+      const isBeforeThisTable =
+        im.before_table_id === tbl.id ||
+        (im.before_table_id === undefined &&
+          tIdx === 0 &&
+          Array.isArray(im.bbox_pct) &&
+          typeof tbl.y_start_pct === "number" &&
+          im.bbox_pct[3] <= tbl.y_start_pct + 5);
+      if (isBeforeThisTable) {
         usedImgIdx.add(iIdx);
         slotImages.push(im);
       }
