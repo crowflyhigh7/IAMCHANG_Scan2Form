@@ -67,15 +67,16 @@ const SYSTEM_PROMPT = `당신은 스캔된 한국어/영문 문서 이미지를 
 }
 
 중요 규칙:
-1. col_widths_pct 배열의 합은 정확히 100이 되어야 하며, 표의 실제 가로 비율을 충실히 반영하세요. 불필요한 미세 열 쪼개기는 피하되, 병합 구조(결재란: 결재/담당/과장/전무/사장, 상하 다른 열 분할)를 수용할 수 있는 최소 공통 열 그리드를 사용하세요.
-2. row_heights_mm는 각 행의 실제 세로 높이(mm)를 반영하세요(예: 사유 입력 큰 칸은 65~90mm, 하단 서명/제출 칸은 35~55mm).
-3. 모든 셀은 row, col, rowspan, colspan이 겹치지 않고 전체 그리드를 빈틈없이 채워야 합니다. 빈 셀도 lines: [] 로 포함하세요.
-4. 줄별(lines) 스타일을 매우 정확하게 분리하세요:
+1. col_widths_pct 배열의 길이는 표의 전체 세로 열(column) 수와 정확히 같아야 하며 합은 100이어야 합니다. 표의 실제 가로 비율을 충실히 반영하되, 상하 다른 열 분할(예: 결재란의 담당/과장/전무/사장, 소속/차량번호/인천31바, 비고/승인)을 모두 수용할 수 있는 공통 열 그리드를 설계하세요.
+2. 각 행(row)마다 셀들의 colspan 합이 col_widths_pct 길이와 일치하는지 반드시 검산하세요. 우측 결재란(담당, 과장, 전무, 사장)이나 우측 입력란(차량번호, 인천31바, 성명, 승인)이 누락되거나 잘리면 안 됩니다. 결재 칸의 rowspan은 결재란 높이에만 맞추고 아래 데이터 행(소속/차량번호 행)을 침범하지 마세요.
+3. row_heights_mm는 각 행의 실제 세로 높이(mm)를 반영하세요(예: 사유 입력 큰 칸은 65~90mm, 하단 서명/제출 칸은 35~55mm).
+4. 모든 셀은 row, col, rowspan, colspan이 겹치지 않고 전체 그리드를 빈틈없이 채워야 합니다. 빈 셀도 lines: [] 로 포함하세요.
+5. 줄별(lines) 스타일을 매우 정확하게 분리하세요:
    - 큰 제목(예: "결 근 계")은 font_size_pt: 22~26, bold: true, underline: true(밑줄이 있는 경우).
    - 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 하단 칸 본문 10.5pt + 마지막 줄 "동우교통주식회사 대표이사 귀하" 14~16pt bold), 각 줄을 별도 line 객체로 넣고 줄 사이 넓은 간격은 space_before_pt(예: 12~24)로 표현하세요.
    - 양식 내 기입용 빈칸("위와 같이          하겠기에", "20    년    월    일")은 띄어쓰기 공백을 그대로 유지하세요.
    - 직인 표시 "(인)", 체크박스 "☐"/"☑"도 빠뜨리지 마세요.
-5. 배경색이 흰색이면 bg_color_hex는 null로, 회색/연한 색 음영이 있으면 6자리 HEX(예: "EAECEF")로 지정하세요.`;
+6. 배경색이 흰색이면 bg_color_hex는 null로, 회색/연한 색 음영이 있으면 6자리 HEX(예: "EAECEF")로 지정하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -97,6 +98,75 @@ function stripMarkdownFences(raw: string): string {
     return trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   }
   return trimmed;
+}
+
+interface RawCell {
+  row: number;
+  col: number;
+  rowspan?: number;
+  colspan?: number;
+  [key: string]: unknown;
+}
+
+interface RawElement {
+  kind?: string;
+  col_widths_pct?: number[];
+  row_heights_mm?: number[];
+  cells?: RawCell[];
+  [key: string]: unknown;
+}
+
+function normalizePageIR(page: { elements?: RawElement[]; [key: string]: unknown }): unknown {
+  if (!page || !Array.isArray(page.elements)) return page;
+
+  for (const elem of page.elements) {
+    if (elem.kind !== "table" || !Array.isArray(elem.cells)) continue;
+
+    for (const cell of elem.cells) {
+      cell.row = Math.max(0, Math.round(Number(cell.row) || 0));
+      cell.col = Math.max(0, Math.round(Number(cell.col) || 0));
+      cell.rowspan = Math.max(1, Math.round(Number(cell.rowspan) || 1));
+      cell.colspan = Math.max(1, Math.round(Number(cell.colspan) || 1));
+    }
+
+    // Sort top-to-bottom, left-to-right and trim any rowspan that collides with a cell below it
+    elem.cells.sort((a, b) => a.row - b.row || a.col - b.col);
+    for (let i = 0; i < elem.cells.length; i++) {
+      const top = elem.cells[i];
+      const tC1 = top.col;
+      const tC2 = top.col + (top.colspan ?? 1);
+      for (let j = i + 1; j < elem.cells.length; j++) {
+        const other = elem.cells[j];
+        if (other.row > top.row && other.row < top.row + (top.rowspan ?? 1)) {
+          const oC1 = other.col;
+          const oC2 = other.col + (other.colspan ?? 1);
+          if (Math.max(tC1, oC1) < Math.min(tC2, oC2)) {
+            top.rowspan = Math.max(1, other.row - top.row);
+          }
+        }
+      }
+    }
+
+    const maxRow = Math.max(
+      Array.isArray(elem.row_heights_mm) ? elem.row_heights_mm.length : 0,
+      ...elem.cells.map((c) => c.row + (c.rowspan ?? 1)),
+    );
+    const maxCol = Math.max(
+      Array.isArray(elem.col_widths_pct) ? elem.col_widths_pct.length : 0,
+      ...elem.cells.map((c) => c.col + (c.colspan ?? 1)),
+    );
+
+    const rowHeights = Array.isArray(elem.row_heights_mm) ? [...elem.row_heights_mm] : [];
+    while (rowHeights.length < maxRow) rowHeights.push(10);
+    elem.row_heights_mm = rowHeights;
+
+    const colWidths = Array.isArray(elem.col_widths_pct) ? [...elem.col_widths_pct] : [];
+    const avgCol = colWidths.length > 0 ? Math.max(4, 100 / Math.max(1, maxCol)) : 100 / Math.max(1, maxCol);
+    while (colWidths.length < maxCol) colWidths.push(avgCol);
+    const totalW = colWidths.reduce((acc, v) => acc + (Number(v) || 0), 0) || 100;
+    elem.col_widths_pct = colWidths.map((v) => Number((((Number(v) || 0) / totalW) * 100).toFixed(2)));
+  }
+  return page;
 }
 
 export default {
@@ -170,6 +240,9 @@ export default {
             generationConfig: {
               temperature: 0.1,
               responseMimeType: "application/json",
+              thinkingConfig: {
+                thinkingBudget: 2048,
+              },
             },
           }),
         });
@@ -191,7 +264,7 @@ export default {
           return jsonResponse({ error: "Gemini 응답이 비어 있습니다." }, 502);
         }
 
-        const parsed = JSON.parse(stripMarkdownFences(rawText));
+        const parsed = normalizePageIR(JSON.parse(stripMarkdownFences(rawText)));
         logEvent("info", "analyze_success", {
           model,
           pageIndex: body.pageIndex ?? 0,

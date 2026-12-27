@@ -564,8 +564,14 @@
             table.appendChild(colgroup);
           }
 
-          const nRows = rowHeights.length || 1;
-          const nCols = colWidths.length || 1;
+          const nRows = Math.max(
+            rowHeights.length || 1,
+            ...(elem.cells || []).map((c) => (c.row || 0) + (c.rowspan || 1)),
+          );
+          const nCols = Math.max(
+            colWidths.length || 1,
+            ...(elem.cells || []).map((c) => (c.col || 0) + (c.colspan || 1)),
+          );
           const cellMap = new Map();
           (elem.cells || []).forEach((c) => cellMap.set(`${c.row}:${c.col}`, c));
           const occupied = new Set();
@@ -698,7 +704,9 @@
               const c1 = tc.col + 1;
               const r2 = r1 + (tc.rowspan || 1) - 1;
               const c2 = c1 + (tc.colspan || 1) - 1;
-              if (r2 > r1 || c2 > c1) ws.mergeCells(r1, c1, r2, c2);
+              if (r2 > r1 || c2 > c1) {
+                try { ws.mergeCells(r1, c1, r2, c2); } catch {}
+              }
 
               const xlCell = ws.getCell(r1, c1);
               const lines = (tc.lines || []).filter((l) => l.text !== undefined);
@@ -817,10 +825,19 @@
             );
           } else if (elem.kind === "table") {
             const colPcts = elem.col_widths_pct || [100];
-            const colTwips = colPcts.map((pct) => Math.max(300, Math.round((pct / 100) * usableTwips)));
+            const nCols = Math.max(
+              colPcts.length,
+              ...(elem.cells || []).map((c) => (c.col || 0) + (c.colspan || 1)),
+            );
+            const paddedPcts = [...colPcts];
+            while (paddedPcts.length < nCols) paddedPcts.push(100 / nCols);
+            const pctSum = paddedPcts.reduce((a, b) => a + b, 0) || 100;
+            const colTwips = paddedPcts.map((pct) => Math.max(300, Math.round(((pct / pctSum) * usableTwips))));
             const rowHeights = elem.row_heights_mm || [10];
-            const nRows = rowHeights.length;
-            const nCols = colPcts.length;
+            const nRows = Math.max(
+              rowHeights.length,
+              ...(elem.cells || []).map((c) => (c.row || 0) + (c.rowspan || 1)),
+            );
 
             const cellMap = new Map();
             (elem.cells || []).forEach((c) => cellMap.set(`${c.row}:${c.col}`, c));
