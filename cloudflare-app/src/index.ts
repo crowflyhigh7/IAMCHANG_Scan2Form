@@ -22,9 +22,17 @@ interface LockedCellInput {
 
 interface LockedTableInput {
   id: string;
+  table_width_mm?: number;
   col_widths_pct: number[];
   row_heights_mm: number[];
   cells: LockedCellInput[];
+}
+
+interface MarginsInput {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
 }
 
 interface AnalyzeRequestBody {
@@ -32,6 +40,7 @@ interface AnalyzeRequestBody {
   mimeType?: string;
   pageIndex?: number;
   mode?: "ai_only" | "fill_grid";
+  margins_mm?: MarginsInput;
   lockedTables?: LockedTableInput[];
 }
 
@@ -92,14 +101,14 @@ const SYSTEM_PROMPT = `당신은 스캔된 한국어/영문 문서 이미지를 
 }
 
 중요 규칙:
-1. col_widths_pct 배열의 길이는 표의 전체 세로 열(column) 수와 정확히 같아야 하며 합은 100이어야 합니다. 표의 실제 가로 비율을 충실히 반영하되, 상하 다른 열 분할(예: 결재란의 담당/과장/전무/사장, 소속/차량번호/인천31바, 비고/승인)을 모두 수용할 수 있는 공통 열 그리드를 설계하세요.
-2. 각 행(row)마다 셀들의 colspan 합이 col_widths_pct 길이와 일치하는지 반드시 검산하세요. 우측 결재란(담당, 과장, 전무, 사장)이나 우측 입력란(차량번호, 인천31바, 성명, 승인)이 누락되거나 잘리면 안 됩니다. 결재 칸의 rowspan은 결재란 높이에만 맞추고 아래 데이터 행(소속/차량번호 행)을 침범하지 마세요.
-3. row_heights_mm는 각 행의 실제 세로 높이(mm)를 반영하세요(예: 사유 입력 큰 칸은 65~90mm, 하단 서명/제출 칸은 35~55mm).
+1. col_widths_pct 배열의 길이는 표의 전체 세로 열(column) 수와 정확히 같아야 하며 합은 100이어야 합니다. 표의 실제 가로 비율을 충실히 반영하되, 상하 다른 열 분할(결재란, 다중 항목 행 등)을 모두 수용할 수 있는 공통 열 그리드를 설계하세요.
+2. 각 행(row)마다 셀들의 colspan 합이 col_widths_pct 길이와 일치하는지 반드시 검산하세요. 우측 결재란이나 우측 입력란이 누락되거나 잘리면 안 됩니다. 결재 칸의 rowspan은 결재란 높이에만 맞추고 아래 데이터 행을 침범하지 마세요.
+3. row_heights_mm는 각 행의 실제 세로 높이(mm)를 반영하세요(예: 넓은 내용 입력 칸은 50~90mm, 하단 서명/제출 칸은 30~55mm).
 4. 모든 셀은 row, col, rowspan, colspan이 겹치지 않고 전체 그리드를 빈틈없이 채워야 합니다. 빈 셀도 lines: [] 로 포함하세요.
 5. 줄별(lines) 스타일을 매우 정확하게 분리하세요:
-   - 큰 제목(예: "결 근 계")은 font_size_pt: 22~26, bold: true, underline: true(밑줄이 있는 경우).
-   - 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 하단 칸 본문 10.5pt + 마지막 줄 "동우교통주식회사 대표이사 귀하" 14~16pt bold), 각 줄을 별도 line 객체로 넣고 줄 사이 넓은 간격은 space_before_pt(예: 12~24)로 표현하세요.
-   - 양식 내 기입용 빈칸("위와 같이          하겠기에", "20    년    월    일")은 띄어쓰기 공백을 그대로 유지하세요.
+   - 큰 문서 제목은 font_size_pt: 20~26, bold: true, underline: true(밑줄이 있는 경우).
+   - 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 넣고 줄 사이 넓은 간격은 space_before_pt(예: 12~24)로 표현하세요.
+   - 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백을 그대로 유지하세요.
    - 직인 표시 "(인)", 체크박스 "☐"/"☑"도 빠뜨리지 마세요.
 6. 배경색이 흰색이면 bg_color_hex는 null로, 회색/연한 색 음영이 있으면 6자리 HEX(예: "EAECEF")로 지정하세요.`;
 
@@ -141,10 +150,10 @@ const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽�
 
 중요 규칙:
 1. 제공된 lockedTables의 모든 셀 key를 하나도 빠뜨리지 말고 확인하세요. 각 셀의 bbox_pct([x1%, y1%, x2%, y2%]) 위치를 이미지에서 직접 보고 그 칸 안에 있는 글자만 추출하세요.
-2. 특히 작은 2글자 한글 라벨(담당, 과장, 전무, 사장, 결재, 소속, 차량번호, 사번, 성명, 일자, 사유, 비고, 승인 등)도 절대 누락하지 마세요. 실제로 비어 있는 입력칸은 lines: [] 로 두세요.
-3. 큰 제목(예: "결 근 계")은 font_size_pt: 22~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
-4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 하단 칸 본문 10.5pt + 마지막 줄 "동우교통주식회사 대표이사 귀하" 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
-5. 양식 내 기입용 빈칸("위와 같이          하겠기에", "20    년    월    일")의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.`;
+2. 특히 작은 1~3글자 한글 라벨(항목명, 결재 직책 등)도 절대 누락하지 마세요. 실제로 비어 있는 입력칸은 lines: [] 로 두세요.
+3. 큰 문서 제목은 font_size_pt: 20~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
+4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 본문 10.5pt + 하단 수신처/기관명 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
+5. 양식 내 기입용 빈칸("20    년    월    일" 등)의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.`;
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -212,7 +221,11 @@ interface FillGridResult {
   >;
 }
 
-function assembleLockedGridPage(lockedTables: LockedTableInput[], fill: FillGridResult) {
+function assembleLockedGridPage(
+  lockedTables: LockedTableInput[],
+  fill: FillGridResult,
+  marginsMm?: MarginsInput,
+) {
   const elements: unknown[] = [];
   const outside = Array.isArray(fill.outside_paragraphs) ? fill.outside_paragraphs : [];
   outside
@@ -237,6 +250,7 @@ function assembleLockedGridPage(lockedTables: LockedTableInput[], fill: FillGrid
     elements.push({
       kind: "table",
       id: tbl.id,
+      table_width_mm: tbl.table_width_mm,
       col_widths_pct: tbl.col_widths_pct,
       row_heights_mm: tbl.row_heights_mm,
       cells: tbl.cells.map((c) => {
@@ -274,7 +288,7 @@ function assembleLockedGridPage(lockedTables: LockedTableInput[], fill: FillGrid
 
   return {
     orientation: fill.orientation === "landscape" ? "landscape" : "portrait",
-    margins_mm: { top: 12, right: 12, bottom: 12, left: 12 },
+    margins_mm: marginsMm || { top: 12, right: 12, bottom: 12, left: 12 },
     elements,
   };
 }
@@ -446,7 +460,7 @@ export default {
 
         const rawJson = JSON.parse(stripMarkdownFences(rawText));
         const parsed = isFillGrid
-          ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult)
+          ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult, body.margins_mm)
           : normalizePageIR(rawJson);
         logEvent("info", "analyze_success", {
           model,

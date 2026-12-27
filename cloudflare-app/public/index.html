@@ -263,11 +263,11 @@
         </div>
         <div class="options">
           <label class="opt">
-            변환 모드
-            <select id="modeSelect">
-              <option value="hybrid" selected>고정 격자 + AI 텍스트 (추천)</option>
-              <option value="grid_only">테두리·간격만 (빈 양식 · 0원)</option>
-              <option value="ai_only">AI 전체 분석 (테두리 없는 표)</option>
+            선 검출 민감도
+            <select id="sensitivitySelect">
+              <option value="normal" selected>표준 (권장)</option>
+              <option value="faint">흐린 스캔 (민감)</option>
+              <option value="bold">진한 선 (보수적)</option>
             </select>
           </label>
           <label class="opt">
@@ -285,7 +285,8 @@
               <option value="1.5">표준 (1.5x)</option>
             </select>
           </label>
-          <button class="primary" id="startBtn" disabled>변환 시작</button>
+          <button class="primary" id="step1GridBtn" disabled>1단계: 테두리·격자 추출 (무료)</button>
+          <button id="aiOnlyBtn" disabled title="표 테두리가 없는 자유 양식용">AI 전체 분석</button>
         </div>
       </div>
 
@@ -317,6 +318,7 @@
           </label>
         </div>
         <div class="toolbar-group">
+          <button class="primary" id="step2FillBtn" style="display:none;padding:8px 14px;">2단계: 이 격자에 AI 텍스트 채우기</button>
           <button class="success" id="dlXlsxBtn">Excel (.xlsx) 다운로드</button>
           <button class="success" id="dlDocxBtn">Word (.docx) 다운로드</button>
           <button id="dlIrBtn">IR (.json)</button>
@@ -359,7 +361,11 @@
     const fileInput = document.getElementById("fileInput");
     const dropzone = document.getElementById("dropzone");
     const fileLabel = document.getElementById("fileLabel");
-    const startBtn = document.getElementById("startBtn");
+    const step1GridBtn = document.getElementById("step1GridBtn");
+    const aiOnlyBtn = document.getElementById("aiOnlyBtn");
+    const step2FillBtn = document.getElementById("step2FillBtn");
+    const sensitivitySelect = document.getElementById("sensitivitySelect");
+    const formatSelect = document.getElementById("formatSelect");
     const statusBar = document.getElementById("statusBar");
     const statusStage = document.getElementById("statusStage");
     const statusTime = document.getElementById("statusTime");
@@ -379,6 +385,7 @@
     let currentPageIdx = 0;
     let zoomPct = 100;
     let hasServerKey = false;
+    let isGridLockedPendingFill = false;
 
     apiKeyInput.value = localStorage.getItem("scan2form_gemini_key") || "";
 
@@ -419,7 +426,8 @@
       if (!file) return;
       selectedFile = file;
       fileLabel.innerHTML = `<strong>선택된 파일:</strong> ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
-      startBtn.disabled = false;
+      step1GridBtn.disabled = false;
+      aiOnlyBtn.disabled = false;
     }
 
     dropzone.addEventListener("click", () => fileInput.click());
@@ -492,7 +500,7 @@
       return clusters.map((c) => Math.round(c.reduce((a, b) => a + b, 0) / c.length));
     }
 
-    async function detectPixelTablesFromDataUrl(dataUrl) {
+    async function detectPixelTablesFromDataUrl(dataUrl, sensitivity = "normal") {
       const img = await new Promise((resolve, reject) => {
         const el = new Image();
         el.onload = () => resolve(el);
@@ -512,7 +520,9 @@
       for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
         gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
       }
-      const thresh = computeOtsuThreshold(gray);
+      const threshOffset = sensitivity === "faint" ? 22 : sensitivity === "bold" ? -20 : 0;
+      const maxGap = sensitivity === "faint" ? 4 : sensitivity === "bold" ? 1 : 2;
+      const thresh = Math.min(232, Math.max(95, computeOtsuThreshold(gray) + threshOffset));
       const ink = new Uint8Array(w * h);
       for (let i = 0; i < gray.length; i++) ink[i] = gray[i] < thresh ? 1 : 0;
 
@@ -535,7 +545,7 @@
           x++;
           while (x < w) {
             if (ink[rowOff + x]) { xEnd = x; gap = 0; }
-            else { gap++; if (gap > 2) break; }
+            else { gap++; if (gap > maxGap) break; }
             x++;
           }
           if (xEnd - xStart + 1 >= kw) {
@@ -556,7 +566,7 @@
           y++;
           while (y < h) {
             if (ink[y * w + x]) { yEnd = y; gap = 0; }
-            else { gap++; if (gap > 2) break; }
+            else { gap++; if (gap > maxGap) break; }
             y++;
           }
           if (yEnd - yStart + 1 >= kh) {
@@ -777,17 +787,129 @@
       return { orientation, margins_mm: marginsMm, tables };
     }
 
-    startBtn.addEventListener("click", async () => {
+    async function runStep1GridExtraction(reloadImages = true) {
       if (!selectedFile) return;
-      const convMode = document.getElementById("modeSelect").value;
+      step1GridBtn.disabled = true;
+      aiOnlyBtn.disabled = true;
+      statusBar.classList.add("visible");
+      statusStage.textContent = "1단계: 테두리·격자 추출 중 (API 비용 0원)...";
+      statusTime.textContent = "";
+      const t0 = performance.now();
+
+      try {
+        if (reloadImages || !pageImages.length) {
+          workspace.classList.remove("visible");
+          const scale = Number(document.getElementById("scaleSelect").value);
+          pageImages = await fileToPageDataUrls(selectedFile, scale);
+        }
+        const sensitivity = sensitivitySelect.value;
+        pagesIR = [];
+        let totalTables = 0;
+        for (let i = 0; i < pageImages.length; i++) {
+          const detected = await detectPixelTablesFromDataUrl(pageImages[i], sensitivity);
+          totalTables += detected.tables.length;
+          pagesIR.push({
+            orientation: detected.orientation,
+            margins_mm: detected.margins_mm,
+            elements: detected.tables,
+          });
+        }
+        isGridLockedPendingFill = totalTables > 0;
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+        statusStage.textContent = totalTables > 0
+          ? "1단계 완료: 격자 확인 후 [2단계: 이 격자에 AI 텍스트 채우기]를 누르거나 빈 양식으로 바로 다운로드하세요."
+          : "표 테두리를 찾지 못했습니다. [선 검출 민감도]를 '흐린 스캔'으로 바꾸거나 [AI 전체 분석]을 눌러주세요.";
+        statusTime.textContent = `소요 시간: ${elapsed}초 (API 0원)`;
+        renderWorkspace();
+      } catch (err) {
+        statusStage.textContent = `오류: ${err.message}`;
+      } finally {
+        step1GridBtn.disabled = false;
+        aiOnlyBtn.disabled = false;
+      }
+    }
+
+    step1GridBtn.addEventListener("click", () => runStep1GridExtraction(true));
+
+    sensitivitySelect.addEventListener("change", () => {
+      if (isGridLockedPendingFill && pageImages.length > 0) {
+        runStep1GridExtraction(false);
+      }
+    });
+
+    formatSelect.addEventListener("change", () => {
+      const fmt = formatSelect.value;
+      document.getElementById("dlXlsxBtn").style.display = fmt === "both" || fmt === "xlsx" ? "" : "none";
+      document.getElementById("dlDocxBtn").style.display = fmt === "both" || fmt === "docx" ? "" : "none";
+    });
+
+    step2FillBtn.addEventListener("click", async () => {
+      if (!pageImages.length || !pagesIR.length) return;
       const clientKey = apiKeyInput.value.trim();
-      if (convMode !== "grid_only" && !hasServerKey && !clientKey) {
+      if (!hasServerKey && !clientKey) {
         keyDrawer.classList.add("visible");
         showToast("Gemini API 키를 먼저 입력해 주세요.");
         return;
       }
+      step2FillBtn.disabled = true;
+      step1GridBtn.disabled = true;
+      aiOnlyBtn.disabled = true;
+      statusBar.classList.add("visible");
+      const t0 = performance.now();
 
-      startBtn.disabled = true;
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (clientKey) headers["X-Gemini-Api-Key"] = clientKey;
+
+        for (let i = 0; i < pageImages.length; i++) {
+          const lockedTables = (pagesIR[i]?.elements || []).filter((e) => e.kind === "table");
+          statusStage.textContent = `2단계: ${i + 1} / ${pageImages.length} 페이지 확정 격자에 AI 텍스트·스타일 채우는 중...`;
+          const [meta, base64] = pageImages[i].split(",");
+          const mimeMatch = meta.match(/data:(.*?);/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
+
+          const res = await fetch("/api/analyze", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              imageBase64: base64,
+              mimeType,
+              pageIndex: i,
+              mode: lockedTables.length ? "fill_grid" : "ai_only",
+              margins_mm: pagesIR[i]?.margins_mm,
+              lockedTables: lockedTables.length ? lockedTables : undefined,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "AI 채우기 실패");
+          pagesIR[i] = data.page;
+        }
+
+        isGridLockedPendingFill = false;
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+        statusStage.textContent = "2단계 완료: 확정된 격자에 텍스트·스타일이 채워졌습니다.";
+        statusTime.textContent = `AI 채우기 소요 시간: ${elapsed}초`;
+        renderWorkspace();
+        showToast("확정된 격자에 AI 텍스트·스타일이 채워졌습니다.");
+      } catch (err) {
+        statusStage.textContent = `오류: ${err.message}`;
+      } finally {
+        step2FillBtn.disabled = false;
+        step1GridBtn.disabled = false;
+        aiOnlyBtn.disabled = false;
+      }
+    });
+
+    aiOnlyBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      const clientKey = apiKeyInput.value.trim();
+      if (!hasServerKey && !clientKey) {
+        keyDrawer.classList.add("visible");
+        showToast("Gemini API 키를 먼저 입력해 주세요.");
+        return;
+      }
+      step1GridBtn.disabled = true;
+      aiOnlyBtn.disabled = true;
       workspace.classList.remove("visible");
       statusBar.classList.add("visible");
       statusStage.textContent = "문서 이미지 준비 중...";
@@ -798,74 +920,42 @@
         const scale = Number(document.getElementById("scaleSelect").value);
         pageImages = await fileToPageDataUrls(selectedFile, scale);
         pagesIR = [];
+        const headers = { "Content-Type": "application/json" };
+        if (clientKey) headers["X-Gemini-Api-Key"] = clientKey;
 
         for (let i = 0; i < pageImages.length; i++) {
-          const dataUrl = pageImages[i];
-          if (convMode === "grid_only") {
-            statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 테두리·간격 추출 중 (API 0원)...`;
-            const detected = await detectPixelTablesFromDataUrl(dataUrl);
-            pagesIR.push({
-              orientation: detected.orientation,
-              margins_mm: detected.margins_mm,
-              elements: detected.tables,
-            });
-            continue;
-          }
-
-          let lockedTables = null;
-          if (convMode === "hybrid") {
-            statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 픽셀 격자 검출 중...`;
-            const detected = await detectPixelTablesFromDataUrl(dataUrl);
-            if (detected.tables.length > 0) {
-              lockedTables = detected.tables;
-            }
-          }
-
-          statusStage.textContent = lockedTables
-            ? `${i + 1} / ${pageImages.length} 페이지 고정 격자 + AI 텍스트/스타일 채우는 중...`
-            : `${i + 1} / ${pageImages.length} 페이지 Gemini AI 정밀 분석 중...`;
-
-          const [meta, base64] = dataUrl.split(",");
+          statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 AI 전체 분석 중...`;
+          const [meta, base64] = pageImages[i].split(",");
           const mimeMatch = meta.match(/data:(.*?);/);
           const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
-
-          const headers = { "Content-Type": "application/json" };
-          if (clientKey) headers["X-Gemini-Api-Key"] = clientKey;
-
-          const payload = {
-            imageBase64: base64,
-            mimeType,
-            pageIndex: i,
-            mode: lockedTables ? "fill_grid" : "ai_only",
-            lockedTables: lockedTables || undefined,
-          };
-
           const res = await fetch("/api/analyze", {
             method: "POST",
             headers,
-            body: JSON.stringify(payload),
+            body: JSON.stringify({ imageBase64: base64, mimeType, pageIndex: i, mode: "ai_only" }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "분석 실패");
           pagesIR.push(data.page);
         }
-
+        isGridLockedPendingFill = false;
         const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-        statusStage.textContent = convMode === "grid_only" ? "테두리·간격 추출 완료 (API 호출 없음)" : "복원 완료";
+        statusStage.textContent = "AI 전체 분석 완료";
         statusTime.textContent = `총 소요 시간: ${elapsed}초`;
         renderWorkspace();
       } catch (err) {
         statusStage.textContent = `오류: ${err.message}`;
       } finally {
-        startBtn.disabled = false;
+        step1GridBtn.disabled = false;
+        aiOnlyBtn.disabled = false;
       }
     });
 
     function renderWorkspace() {
       workspace.classList.add("visible");
-      const fmt = document.getElementById("formatSelect").value;
+      const fmt = formatSelect.value;
       document.getElementById("dlXlsxBtn").style.display = fmt === "both" || fmt === "xlsx" ? "" : "none";
       document.getElementById("dlDocxBtn").style.display = fmt === "both" || fmt === "docx" ? "" : "none";
+      step2FillBtn.style.display = isGridLockedPendingFill ? "" : "none";
 
       pageSelect.innerHTML = "";
       pagesIR.forEach((_, idx) => {
