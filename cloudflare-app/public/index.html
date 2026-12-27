@@ -657,7 +657,9 @@
       }
 
       const orientation = w > h ? "landscape" : "portrait";
-      const usableWidthMm = orientation === "landscape" ? 273 : 186;
+      const pageWidthMm = orientation === "landscape" ? 297 : 210;
+      const pageHeightMm = orientation === "landscape" ? 210 : 297;
+      const mmPerPx = pageWidthMm / w;
 
       const tables = [];
       regions.forEach((reg, idx) => {
@@ -668,14 +670,14 @@
         const nRows = rowEdges.length - 1;
         const nCols = colEdges.length - 1;
         const totalPxW = Math.max(1, colEdges[nCols] - colEdges[0]);
+        const tableWidthMm = Number((totalPxW * mmPerPx).toFixed(1));
         const colWidthsPct = [];
         for (let c = 0; c < nCols; c++) {
           colWidthsPct.push(Number((((colEdges[c + 1] - colEdges[c]) / totalPxW) * 100).toFixed(2)));
         }
-        const mmPerPx = usableWidthMm / totalPxW;
         const rowHeightsMm = [];
         for (let r = 0; r < nRows; r++) {
-          rowHeightsMm.push(Number(Math.max(6, (rowEdges[r + 1] - rowEdges[r]) * mmPerPx).toFixed(1)));
+          rowHeightsMm.push(Number(Math.max(4, (rowEdges[r + 1] - rowEdges[r]) * mmPerPx).toFixed(1)));
         }
 
         const tableId = `t_${idx + 1}`;
@@ -756,13 +758,23 @@
         tables.push({
           kind: "table",
           id: tableId,
+          table_width_mm: tableWidthMm,
           col_widths_pct: colWidthsPct,
           row_heights_mm: rowHeightsMm,
           cells,
         });
       });
 
-      return { orientation, tables };
+      const marginsMm = regions.length
+        ? {
+            top: Number(Math.max(6, Math.min(...regions.map((r) => r.ry1)) * mmPerPx).toFixed(1)),
+            left: Number(Math.max(6, Math.min(...regions.map((r) => r.rx1)) * mmPerPx).toFixed(1)),
+            right: Number(Math.max(6, (w - Math.max(...regions.map((r) => r.rx2))) * mmPerPx).toFixed(1)),
+            bottom: Number(Math.max(6, (h - Math.max(...regions.map((r) => r.ry2))) * mmPerPx).toFixed(1)),
+          }
+        : { top: 12, right: 12, bottom: 12, left: 12 };
+
+      return { orientation, margins_mm: marginsMm, tables };
     }
 
     startBtn.addEventListener("click", async () => {
@@ -794,7 +806,7 @@
             const detected = await detectPixelTablesFromDataUrl(dataUrl);
             pagesIR.push({
               orientation: detected.orientation,
-              margins_mm: { top: 12, right: 12, bottom: 12, left: 12 },
+              margins_mm: detected.margins_mm,
               elements: detected.tables,
             });
             continue;
@@ -880,6 +892,14 @@
       docSheet.innerHTML = "";
       const page = pagesIR[idx];
       if (!page) return;
+      const isLand = page.orientation === "landscape";
+      const pageWmm = isLand ? 297 : 210;
+      const pageHmm = isLand ? 210 : 297;
+      const m = page.margins_mm || { top: 12, right: 12, bottom: 12, left: 12 };
+      const sheetW = Math.max(420, docSheet.clientWidth || 680);
+      const pxPerMm = sheetW / pageWmm;
+      docSheet.style.padding = `${Math.round((m.top || 12) * pxPerMm)}px ${Math.round((m.right || 12) * pxPerMm)}px ${Math.round((m.bottom || 12) * pxPerMm)}px ${Math.round((m.left || 12) * pxPerMm)}px`;
+      docSheet.style.minHeight = `${Math.round(pageHmm * pxPerMm)}px`;
 
       (page.elements || []).forEach((elem) => {
         if (elem.kind === "paragraph") {
@@ -924,7 +944,7 @@
 
           for (let r = 0; r < nRows; r++) {
             const tr = document.createElement("tr");
-            if (rowHeights[r]) tr.style.height = `${Math.max(22, Math.round(rowHeights[r] * 3.0))}px`;
+            if (rowHeights[r]) tr.style.height = `${Math.max(14, Math.round(rowHeights[r] * pxPerMm))}px`;
             for (let c = 0; c < nCols; c++) {
               if (occupied.has(`${r}:${c}`)) continue;
               const cell = cellMap.get(`${r}:${c}`);
@@ -1016,9 +1036,10 @@
 
         const tables = (page.elements || []).filter((e) => e.kind === "table");
         const baseColWidths = tables[0]?.col_widths_pct || [100];
-        const totalCharWidth = page.orientation === "landscape" ? 130 : 92;
+        const tableWidthMm = tables[0]?.table_width_mm || (page.orientation === "landscape" ? 260 : 180);
+        const tableCharWidth = tableWidthMm / 2.05;
         ws.columns = baseColWidths.map((pct) => ({
-          width: Math.max(4, Number(((pct / 100) * totalCharWidth).toFixed(2))),
+          width: Math.max(0.8, Number(((pct / 100) * tableCharWidth).toFixed(2))),
         }));
 
         let curRow = 1;
@@ -1171,6 +1192,8 @@
             );
           } else if (elem.kind === "table") {
             const colPcts = elem.col_widths_pct || [100];
+            const tblWidthMm = elem.table_width_mm || usableMm;
+            const tblTwips = Math.round((tblWidthMm / 25.4) * 1440);
             const nCols = Math.max(
               colPcts.length,
               ...(elem.cells || []).map((c) => (c.col || 0) + (c.colspan || 1)),
@@ -1178,7 +1201,7 @@
             const paddedPcts = [...colPcts];
             while (paddedPcts.length < nCols) paddedPcts.push(100 / nCols);
             const pctSum = paddedPcts.reduce((a, b) => a + b, 0) || 100;
-            const colTwips = paddedPcts.map((pct) => Math.max(300, Math.round(((pct / pctSum) * usableTwips))));
+            const colTwips = paddedPcts.map((pct) => Math.max(120, Math.round(((pct / pctSum) * tblTwips))));
             const rowHeights = elem.row_heights_mm || [10];
             const nRows = Math.max(
               rowHeights.length,
@@ -1256,7 +1279,7 @@
 
             children.push(
               new D.Table({
-                width: { size: usableTwips, type: D.WidthType.DXA },
+                width: { size: tblTwips, type: D.WidthType.DXA },
                 columnWidths: colTwips,
                 rows,
               }),
