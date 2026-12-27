@@ -4,10 +4,35 @@ export interface Env {
   GEMINI_MODEL?: string;
 }
 
+interface LockedCellInput {
+  key: string;
+  row: number;
+  col: number;
+  rowspan: number;
+  colspan: number;
+  bbox_pct: [number, number, number, number];
+  bg_color_hex: string | null;
+  borders: {
+    top: string;
+    bottom: string;
+    left: string;
+    right: string;
+  };
+}
+
+interface LockedTableInput {
+  id: string;
+  col_widths_pct: number[];
+  row_heights_mm: number[];
+  cells: LockedCellInput[];
+}
+
 interface AnalyzeRequestBody {
   imageBase64?: string;
   mimeType?: string;
   pageIndex?: number;
+  mode?: "ai_only" | "fill_grid";
+  lockedTables?: LockedTableInput[];
 }
 
 const SYSTEM_PROMPT = `당신은 스캔된 한국어/영문 문서 이미지를 실무에서 바로 편집 가능한 Word(.docx) 및 Excel(.xlsx) 서식으로 복원하는 정밀 문서 구조 분석 엔진입니다.
@@ -78,6 +103,49 @@ const SYSTEM_PROMPT = `당신은 스캔된 한국어/영문 문서 이미지를 
    - 직인 표시 "(인)", 체크박스 "☐"/"☑"도 빠뜨리지 마세요.
 6. 배경색이 흰색이면 bg_color_hex는 null로, 회색/연한 색 음영이 있으면 6자리 HEX(예: "EAECEF")로 지정하세요.`;
 
+const FILL_GRID_SYSTEM_PROMPT = `당신은 스캔된 문서 이미지에서 픽셀 검출로 이미 확정된 표 격자(lockedTables)의 각 셀에 텍스트와 줄별 스타일만 정확히 채워 넣는 엔진입니다.
+표의 행/열/병합(row, col, rowspan, colspan, col_widths_pct, row_heights_mm)은 절대 변경하지 마세요.
+반드시 아래 JSON 스키마만 출력하고 마크다운 코드펜스나 설명을 추가하지 마세요.
+
+출력 JSON 스키마:
+{
+  "orientation": "portrait" | "landscape",
+  "outside_paragraphs": [
+    {
+      "position": "above" | "below",
+      "text": "표 바깥에 있는 제목/문구",
+      "font_size_pt": 11,
+      "bold": false,
+      "underline": false,
+      "h_align": "left" | "center" | "right",
+      "color_hex": "000000"
+    }
+  ],
+  "cell_fills": {
+    "<cell_key>": {
+      "v_align": "top" | "center" | "bottom",
+      "lines": [
+        {
+          "text": "줄 텍스트",
+          "font_size_pt": 10.5,
+          "bold": false,
+          "underline": false,
+          "h_align": "left" | "center" | "right",
+          "color_hex": "000000",
+          "space_before_pt": 0
+        }
+      ]
+    }
+  }
+}
+
+중요 규칙:
+1. 제공된 lockedTables의 모든 셀 key를 하나도 빠뜨리지 말고 확인하세요. 각 셀의 bbox_pct([x1%, y1%, x2%, y2%]) 위치를 이미지에서 직접 보고 그 칸 안에 있는 글자만 추출하세요.
+2. 특히 작은 2글자 한글 라벨(담당, 과장, 전무, 사장, 결재, 소속, 차량번호, 사번, 성명, 일자, 사유, 비고, 승인 등)도 절대 누락하지 마세요. 실제로 비어 있는 입력칸은 lines: [] 로 두세요.
+3. 큰 제목(예: "결 근 계")은 font_size_pt: 22~26, bold: true, underline: true(밑줄이 있는 경우)로 지정하세요.
+4. 한 셀 안에 여러 줄이 있고 크기가 다르면(예: 하단 칸 본문 10.5pt + 마지막 줄 "동우교통주식회사 대표이사 귀하" 14~16pt bold), 각 줄을 별도 line 객체로 분리하고 줄 사이 넓은 여백은 space_before_pt(12~24)로 지정하세요.
+5. 양식 내 기입용 빈칸("위와 같이          하겠기에", "20    년    월    일")의 공백과 직인 표시 "(인)", 체크박스 "☐"/"☑"도 정확히 유지하세요.`;
+
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -114,6 +182,101 @@ interface RawElement {
   row_heights_mm?: number[];
   cells?: RawCell[];
   [key: string]: unknown;
+}
+
+interface FillGridResult {
+  orientation?: "portrait" | "landscape";
+  outside_paragraphs?: Array<{
+    position?: "above" | "below";
+    text?: string;
+    font_size_pt?: number;
+    bold?: boolean;
+    underline?: boolean;
+    h_align?: "left" | "center" | "right";
+    color_hex?: string;
+  }>;
+  cell_fills?: Record<
+    string,
+    {
+      v_align?: "top" | "center" | "bottom";
+      lines?: Array<{
+        text?: string;
+        font_size_pt?: number;
+        bold?: boolean;
+        underline?: boolean;
+        h_align?: "left" | "center" | "right";
+        color_hex?: string;
+        space_before_pt?: number;
+      }>;
+    }
+  >;
+}
+
+function assembleLockedGridPage(lockedTables: LockedTableInput[], fill: FillGridResult) {
+  const elements: unknown[] = [];
+  const outside = Array.isArray(fill.outside_paragraphs) ? fill.outside_paragraphs : [];
+  outside
+    .filter((p) => p.position === "above" && p.text)
+    .forEach((p, idx) => {
+      elements.push({
+        kind: "paragraph",
+        id: `p_above_${idx + 1}`,
+        text: p.text || "",
+        font_size_pt: p.font_size_pt || 11,
+        bold: Boolean(p.bold),
+        underline: Boolean(p.underline),
+        h_align: p.h_align || "left",
+        color_hex: p.color_hex || "000000",
+        space_before_pt: 0,
+        space_after_pt: 4,
+      });
+    });
+
+  const fills = fill.cell_fills || {};
+  for (const tbl of lockedTables) {
+    elements.push({
+      kind: "table",
+      id: tbl.id,
+      col_widths_pct: tbl.col_widths_pct,
+      row_heights_mm: tbl.row_heights_mm,
+      cells: tbl.cells.map((c) => {
+        const cf = fills[c.key] || {};
+        return {
+          row: c.row,
+          col: c.col,
+          rowspan: c.rowspan,
+          colspan: c.colspan,
+          bg_color_hex: c.bg_color_hex,
+          v_align: cf.v_align || "center",
+          borders: c.borders,
+          lines: Array.isArray(cf.lines) ? cf.lines : [],
+        };
+      }),
+    });
+  }
+
+  outside
+    .filter((p) => p.position === "below" && p.text)
+    .forEach((p, idx) => {
+      elements.push({
+        kind: "paragraph",
+        id: `p_below_${idx + 1}`,
+        text: p.text || "",
+        font_size_pt: p.font_size_pt || 11,
+        bold: Boolean(p.bold),
+        underline: Boolean(p.underline),
+        h_align: p.h_align || "left",
+        color_hex: p.color_hex || "000000",
+        space_before_pt: 4,
+        space_after_pt: 4,
+      });
+    });
+
+  return {
+    orientation: fill.orientation === "landscape" ? "landscape" : "portrait",
+    margins_mm: { top: 12, right: 12, bottom: 12, left: 12 },
+    elements,
+  };
 }
 
 function normalizePageIR(page: { elements?: RawElement[]; [key: string]: unknown }): unknown {
@@ -212,6 +375,25 @@ export default {
         model,
       )}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
 
+      const isFillGrid = body.mode === "fill_grid" && Array.isArray(body.lockedTables) && body.lockedTables.length > 0;
+      const manifest = isFillGrid
+        ? body.lockedTables!.map((t) => ({
+            id: t.id,
+            cells: t.cells.map((c) => ({
+              key: c.key,
+              row: c.row,
+              col: c.col,
+              rowspan: c.rowspan,
+              colspan: c.colspan,
+              bbox_pct: c.bbox_pct,
+            })),
+          }))
+        : null;
+
+      const userPrompt = isFillGrid
+        ? `확정된 표 격자(lockedTables)의 각 셀 key와 좌표(bbox_pct)는 다음과 같습니다. 모든 key를 빠짐없이 확인해 cell_fills와 표 바깥 문구(outside_paragraphs)만 JSON으로 출력하세요:\n${JSON.stringify(manifest)}`
+        : `이 스캔 문서 페이지(pageIndex=${body.pageIndex ?? 0})의 레이아웃, 병합 셀, 줄별 폰트 크기/굵기/밑줄/정렬/여백, 테두리를 정밀하게 JSON으로 추출하세요.`;
+
       const started = Date.now();
       try {
         const geminiRes = await fetch(endpoint, {
@@ -219,15 +401,13 @@ export default {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             systemInstruction: {
-              parts: [{ text: SYSTEM_PROMPT }],
+              parts: [{ text: isFillGrid ? FILL_GRID_SYSTEM_PROMPT : SYSTEM_PROMPT }],
             },
             contents: [
               {
                 role: "user",
                 parts: [
-                  {
-                    text: `이 스캔 문서 페이지(pageIndex=${body.pageIndex ?? 0})의 레이아웃, 병합 셀, 줄별 폰트 크기/굵기/밑줄/정렬/여백, 테두리를 정밀하게 JSON으로 추출하세요.`,
-                  },
+                  { text: userPrompt },
                   {
                     inlineData: {
                       mimeType,
@@ -241,7 +421,7 @@ export default {
               temperature: 0.1,
               responseMimeType: "application/json",
               thinkingConfig: {
-                thinkingBudget: 2048,
+                thinkingBudget: isFillGrid ? 1024 : 2048,
               },
             },
           }),
@@ -264,13 +444,17 @@ export default {
           return jsonResponse({ error: "Gemini 응답이 비어 있습니다." }, 502);
         }
 
-        const parsed = normalizePageIR(JSON.parse(stripMarkdownFences(rawText)));
+        const rawJson = JSON.parse(stripMarkdownFences(rawText));
+        const parsed = isFillGrid
+          ? assembleLockedGridPage(body.lockedTables!, rawJson as FillGridResult)
+          : normalizePageIR(rawJson);
         logEvent("info", "analyze_success", {
           model,
+          mode: isFillGrid ? "fill_grid" : "ai_only",
           pageIndex: body.pageIndex ?? 0,
           elapsedMs: Date.now() - started,
         });
-        return jsonResponse({ ok: true, model, page: parsed });
+        return jsonResponse({ ok: true, model, mode: isFillGrid ? "fill_grid" : "ai_only", page: parsed });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         logEvent("error", "analyze_exception", { message });

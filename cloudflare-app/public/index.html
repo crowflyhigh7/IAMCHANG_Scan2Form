@@ -263,6 +263,14 @@
         </div>
         <div class="options">
           <label class="opt">
+            변환 모드
+            <select id="modeSelect">
+              <option value="hybrid" selected>고정 격자 + AI 텍스트 (추천)</option>
+              <option value="grid_only">테두리·간격만 (빈 양식 · 0원)</option>
+              <option value="ai_only">AI 전체 분석 (테두리 없는 표)</option>
+            </select>
+          </label>
+          <label class="opt">
             출력 형식
             <select id="formatSelect">
               <option value="both" selected>Excel + Word 모두</option>
@@ -451,10 +459,317 @@
       ];
     }
 
+    function computeOtsuThreshold(gray) {
+      const hist = new Uint32Array(256);
+      for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+      const total = gray.length;
+      let sum = 0;
+      for (let t = 0; t < 256; t++) sum += t * hist[t];
+      let sumB = 0, wB = 0, maxVar = -1, best = 165;
+      for (let t = 0; t < 256; t++) {
+        wB += hist[t];
+        if (wB === 0) continue;
+        const wF = total - wB;
+        if (wF === 0) break;
+        sumB += t * hist[t];
+        const mB = sumB / wB;
+        const mF = (sum - sumB) / wF;
+        const varBetween = wB * wF * (mB - mF) * (mB - mF);
+        if (varBetween > maxVar) { maxVar = varBetween; best = t; }
+      }
+      return Math.min(210, Math.max(115, best));
+    }
+
+    function cluster1D(vals, tol) {
+      if (!vals.length) return [];
+      const sorted = [...vals].sort((a, b) => a - b);
+      const clusters = [[sorted[0]]];
+      for (let i = 1; i < sorted.length; i++) {
+        const cur = clusters[clusters.length - 1];
+        if (sorted[i] - cur[cur.length - 1] <= tol) cur.push(sorted[i]);
+        else clusters.push([sorted[i]]);
+      }
+      return clusters.map((c) => Math.round(c.reduce((a, b) => a + b, 0) / c.length));
+    }
+
+    async function detectPixelTablesFromDataUrl(dataUrl) {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = dataUrl;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      const rgba = ctx.getImageData(0, 0, w, h).data;
+
+      const gray = new Uint8Array(w * h);
+      for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+        gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+      }
+      const thresh = computeOtsuThreshold(gray);
+      const ink = new Uint8Array(w * h);
+      for (let i = 0; i < gray.length; i++) ink[i] = gray[i] < thresh ? 1 : 0;
+
+      const kw = Math.max(36, Math.floor(w / 25));
+      const kh = Math.max(36, Math.floor(h / 42));
+      const hMask = new Uint8Array(w * h);
+      const vMask = new Uint8Array(w * h);
+      const hSegs = [];
+      const vSegs = [];
+
+      // Horizontal run-length lines
+      for (let y = 0; y < h; y++) {
+        const rowOff = y * w;
+        let x = 0;
+        while (x < w) {
+          if (!ink[rowOff + x]) { x++; continue; }
+          const xStart = x;
+          let gap = 0;
+          let xEnd = x;
+          x++;
+          while (x < w) {
+            if (ink[rowOff + x]) { xEnd = x; gap = 0; }
+            else { gap++; if (gap > 2) break; }
+            x++;
+          }
+          if (xEnd - xStart + 1 >= kw) {
+            hSegs.push({ y, x1: xStart, x2: xEnd });
+            for (let k = xStart; k <= xEnd; k++) hMask[rowOff + k] = 1;
+          }
+        }
+      }
+
+      // Vertical run-length lines
+      for (let x = 0; x < w; x++) {
+        let y = 0;
+        while (y < h) {
+          if (!ink[y * w + x]) { y++; continue; }
+          const yStart = y;
+          let gap = 0;
+          let yEnd = y;
+          y++;
+          while (y < h) {
+            if (ink[y * w + x]) { yEnd = y; gap = 0; }
+            else { gap++; if (gap > 2) break; }
+            y++;
+          }
+          if (yEnd - yStart + 1 >= kh) {
+            vSegs.push({ x, y1: yStart, y2: yEnd });
+            for (let k = yStart; k <= yEnd; k++) vMask[k * w + x] = 1;
+          }
+        }
+      }
+
+      // Intersection filter: keep only lines intersecting perpendicular lines
+      const keptH = hSegs.filter((s) => {
+        const y0 = Math.max(0, s.y - 6), y1 = Math.min(h - 1, s.y + 6);
+        const x0 = Math.max(0, s.x1 - 4), x1 = Math.min(w - 1, s.x2 + 4);
+        for (let yy = y0; yy <= y1; yy++) {
+          const off = yy * w;
+          for (let xx = x0; xx <= x1; xx++) if (vMask[off + xx]) return true;
+        }
+        return false;
+      });
+      const keptV = vSegs.filter((s) => {
+        const x0 = Math.max(0, s.x - 6), x1 = Math.min(w - 1, s.x + 6);
+        const y0 = Math.max(0, s.y1 - 4), y1 = Math.min(h - 1, s.y2 + 4);
+        for (let yy = y0; yy <= y1; yy++) {
+          const off = yy * w;
+          for (let xx = x0; xx <= x1; xx++) if (hMask[off + xx]) return true;
+        }
+        return false;
+      });
+
+      if (keptH.length < 2 || keptV.length < 2) {
+        return { orientation: w > h ? "landscape" : "portrait", tables: [] };
+      }
+
+      // Group touching segments into table bounding boxes
+      const allBoxes = [
+        ...keptH.map((s) => ({ x1: s.x1, y1: s.y, x2: s.x2, y2: s.y, isH: true, ref: s })),
+        ...keptV.map((s) => ({ x1: s.x, y1: s.y1, x2: s.x, y2: s.y2, isH: false, ref: s })),
+      ];
+      const visitedSeg = new Uint8Array(allBoxes.length);
+      const regions = [];
+      const pad = 12;
+      for (let i = 0; i < allBoxes.length; i++) {
+        if (visitedSeg[i]) continue;
+        visitedSeg[i] = 1;
+        const queue = [i];
+        const group = [];
+        while (queue.length) {
+          const cur = queue.pop();
+          const b = allBoxes[cur];
+          group.push(b);
+          for (let j = 0; j < allBoxes.length; j++) {
+            if (visitedSeg[j]) continue;
+            const o = allBoxes[j];
+            if (b.x1 - pad <= o.x2 && b.x2 + pad >= o.x1 && b.y1 - pad <= o.y2 && b.y2 + pad >= o.y1) {
+              visitedSeg[j] = 1;
+              queue.push(j);
+            }
+          }
+        }
+        const rx1 = Math.min(...group.map((g) => g.x1));
+        const ry1 = Math.min(...group.map((g) => g.y1));
+        const rx2 = Math.max(...group.map((g) => g.x2));
+        const ry2 = Math.max(...group.map((g) => g.y2));
+        if (rx2 - rx1 >= 60 && ry2 - ry1 >= 40) {
+          regions.push({ rx1, ry1, rx2, ry2, group });
+        }
+      }
+      regions.sort((a, b) => a.ry1 - b.ry1 || a.rx1 - b.rx1);
+
+      const tol = Math.max(6, Math.round(Math.min(w, h) / 220));
+      const band = Math.max(5, Math.floor(tol / 2));
+
+      function hasSegInk(mask, x1, y1, x2, y2) {
+        const sx1 = Math.max(0, Math.min(x1, x2) - band);
+        const sx2 = Math.min(w - 1, Math.max(x1, x2) + band);
+        const sy1 = Math.max(0, Math.min(y1, y2) - band);
+        const sy2 = Math.min(h - 1, Math.max(y1, y2) + band);
+        if (sx2 <= sx1 + 2 || sy2 <= sy1 + 2) return false;
+        if (x2 - x1 >= y2 - y1) {
+          let hits = 0;
+          const total = sx2 - sx1 + 1;
+          for (let xx = sx1; xx <= sx2; xx++) {
+            for (let yy = sy1; yy <= sy2; yy++) {
+              if (mask[yy * w + xx]) { hits++; break; }
+            }
+          }
+          return hits / total >= 0.45;
+        }
+        let hits = 0;
+        const total = sy2 - sy1 + 1;
+        for (let yy = sy1; yy <= sy2; yy++) {
+          const off = yy * w;
+          for (let xx = sx1; xx <= sx2; xx++) {
+            if (mask[off + xx]) { hits++; break; }
+          }
+        }
+        return hits / total >= 0.45;
+      }
+
+      const orientation = w > h ? "landscape" : "portrait";
+      const usableWidthMm = orientation === "landscape" ? 273 : 186;
+
+      const tables = [];
+      regions.forEach((reg, idx) => {
+        const rowEdges = cluster1D(reg.group.filter((g) => g.isH).map((g) => g.ref.y), tol);
+        const colEdges = cluster1D(reg.group.filter((g) => !g.isH).map((g) => g.ref.x), tol);
+        if (rowEdges.length < 2 || colEdges.length < 2) return;
+
+        const nRows = rowEdges.length - 1;
+        const nCols = colEdges.length - 1;
+        const totalPxW = Math.max(1, colEdges[nCols] - colEdges[0]);
+        const colWidthsPct = [];
+        for (let c = 0; c < nCols; c++) {
+          colWidthsPct.push(Number((((colEdges[c + 1] - colEdges[c]) / totalPxW) * 100).toFixed(2)));
+        }
+        const mmPerPx = usableWidthMm / totalPxW;
+        const rowHeightsMm = [];
+        for (let r = 0; r < nRows; r++) {
+          rowHeightsMm.push(Number(Math.max(6, (rowEdges[r + 1] - rowEdges[r]) * mmPerPx).toFixed(1)));
+        }
+
+        const tableId = `t_${idx + 1}`;
+        const occupied = Array.from({ length: nRows }, () => new Uint8Array(nCols));
+        const cells = [];
+
+        for (let r = 0; r < nRows; r++) {
+          for (let c = 0; c < nCols; c++) {
+            if (occupied[r][c]) continue;
+            let cEnd = c;
+            while (cEnd + 1 < nCols) {
+              const bx = colEdges[cEnd + 1];
+              if (hasSegInk(vMask, bx, rowEdges[r] + 5, bx, rowEdges[r + 1] - 5)) break;
+              cEnd++;
+            }
+            let rEnd = r;
+            while (rEnd + 1 < nRows) {
+              const by = rowEdges[rEnd + 1];
+              if (hasSegInk(hMask, colEdges[c] + 5, by, colEdges[cEnd + 1] - 5, by)) break;
+              let collision = false;
+              for (let cc = c; cc <= cEnd; cc++) if (occupied[rEnd + 1][cc]) { collision = true; break; }
+              if (collision) break;
+              rEnd++;
+            }
+            for (let rr = r; rr <= rEnd; rr++) {
+              for (let cc = c; cc <= cEnd; cc++) occupied[rr][cc] = 1;
+            }
+
+            const cx1 = colEdges[c], cy1 = rowEdges[r], cx2 = colEdges[cEnd + 1], cy2 = rowEdges[rEnd + 1];
+            const borders = {
+              top: hasSegInk(hMask, cx1 + 4, cy1, cx2 - 4, cy1) ? "thin" : "none",
+              bottom: hasSegInk(hMask, cx1 + 4, cy2, cx2 - 4, cy2) ? "thin" : "none",
+              left: hasSegInk(vMask, cx1, cy1 + 4, cx1, cy2 - 4) ? "thin" : "none",
+              right: hasSegInk(vMask, cx2, cy1 + 4, cx2, cy2 - 4) ? "thin" : "none",
+            };
+
+            // Sample cell background color
+            let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+            const stepY = Math.max(2, Math.floor((cy2 - cy1) / 14));
+            const stepX = Math.max(2, Math.floor((cx2 - cx1) / 14));
+            for (let sy = cy1 + 5; sy < cy2 - 5; sy += stepY) {
+              for (let sx = cx1 + 5; sx < cx2 - 5; sx += stepX) {
+                const pos = sy * w + sx;
+                if (!ink[pos]) {
+                  const p4 = pos * 4;
+                  sumR += rgba[p4]; sumG += rgba[p4 + 1]; sumB += rgba[p4 + 2]; cnt++;
+                }
+              }
+            }
+            let bgHex = null;
+            if (cnt > 8) {
+              const avgR = Math.round(sumR / cnt), avgG = Math.round(sumG / cnt), avgB = Math.round(sumB / cnt);
+              if (avgR < 238 || avgG < 238 || avgB < 238) {
+                bgHex = [avgR, avgG, avgB].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+              }
+            }
+
+            cells.push({
+              key: `${tableId}:${r}:${c}`,
+              row: r,
+              col: c,
+              rowspan: rEnd - r + 1,
+              colspan: cEnd - c + 1,
+              bbox_pct: [
+                Number(((cx1 / w) * 100).toFixed(2)),
+                Number(((cy1 / h) * 100).toFixed(2)),
+                Number(((cx2 / w) * 100).toFixed(2)),
+                Number(((cy2 / h) * 100).toFixed(2)),
+              ],
+              bg_color_hex: bgHex,
+              v_align: "center",
+              borders,
+              lines: [],
+            });
+          }
+        }
+
+        tables.push({
+          kind: "table",
+          id: tableId,
+          col_widths_pct: colWidthsPct,
+          row_heights_mm: rowHeightsMm,
+          cells,
+        });
+      });
+
+      return { orientation, tables };
+    }
+
     startBtn.addEventListener("click", async () => {
       if (!selectedFile) return;
+      const convMode = document.getElementById("modeSelect").value;
       const clientKey = apiKeyInput.value.trim();
-      if (!hasServerKey && !clientKey) {
+      if (convMode !== "grid_only" && !hasServerKey && !clientKey) {
         keyDrawer.classList.add("visible");
         showToast("Gemini API 키를 먼저 입력해 주세요.");
         return;
@@ -473,8 +788,31 @@
         pagesIR = [];
 
         for (let i = 0; i < pageImages.length; i++) {
-          statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 Gemini AI 정밀 분석 중...`;
           const dataUrl = pageImages[i];
+          if (convMode === "grid_only") {
+            statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 테두리·간격 추출 중 (API 0원)...`;
+            const detected = await detectPixelTablesFromDataUrl(dataUrl);
+            pagesIR.push({
+              orientation: detected.orientation,
+              margins_mm: { top: 12, right: 12, bottom: 12, left: 12 },
+              elements: detected.tables,
+            });
+            continue;
+          }
+
+          let lockedTables = null;
+          if (convMode === "hybrid") {
+            statusStage.textContent = `${i + 1} / ${pageImages.length} 페이지 픽셀 격자 검출 중...`;
+            const detected = await detectPixelTablesFromDataUrl(dataUrl);
+            if (detected.tables.length > 0) {
+              lockedTables = detected.tables;
+            }
+          }
+
+          statusStage.textContent = lockedTables
+            ? `${i + 1} / ${pageImages.length} 페이지 고정 격자 + AI 텍스트/스타일 채우는 중...`
+            : `${i + 1} / ${pageImages.length} 페이지 Gemini AI 정밀 분석 중...`;
+
           const [meta, base64] = dataUrl.split(",");
           const mimeMatch = meta.match(/data:(.*?);/);
           const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
@@ -482,10 +820,18 @@
           const headers = { "Content-Type": "application/json" };
           if (clientKey) headers["X-Gemini-Api-Key"] = clientKey;
 
+          const payload = {
+            imageBase64: base64,
+            mimeType,
+            pageIndex: i,
+            mode: lockedTables ? "fill_grid" : "ai_only",
+            lockedTables: lockedTables || undefined,
+          };
+
           const res = await fetch("/api/analyze", {
             method: "POST",
             headers,
-            body: JSON.stringify({ imageBase64: base64, mimeType, pageIndex: i }),
+            body: JSON.stringify(payload),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "분석 실패");
@@ -493,7 +839,7 @@
         }
 
         const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-        statusStage.textContent = "복원 완료";
+        statusStage.textContent = convMode === "grid_only" ? "테두리·간격 추출 완료 (API 호출 없음)" : "복원 완료";
         statusTime.textContent = `총 소요 시간: ${elapsed}초`;
         renderWorkspace();
       } catch (err) {
