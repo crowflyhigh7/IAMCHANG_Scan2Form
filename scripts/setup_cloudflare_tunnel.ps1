@@ -26,11 +26,11 @@ if (-not (Test-Path $CertPath)) {
 }
 
 Write-Host "2) Checking/creating Cloudflare Tunnel '$TunnelName' ..." -ForegroundColor Cyan
-$Existing = @(& $CloudflaredExe tunnel list --output json | ConvertFrom-Json | Where-Object { $_.name -eq $TunnelName -and -not $_.deleted_at })
+$Existing = @(& $CloudflaredExe tunnel list --output json | ConvertFrom-Json | Where-Object { $_.name -eq $TunnelName })
 if (-not $Existing) {
     & $CloudflaredExe tunnel create $TunnelName
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $Existing = @(& $CloudflaredExe tunnel list --output json | ConvertFrom-Json | Where-Object { $_.name -eq $TunnelName -and -not $_.deleted_at })
+    $Existing = @(& $CloudflaredExe tunnel list --output json | ConvertFrom-Json | Where-Object { $_.name -eq $TunnelName })
 }
 
 $TunnelId = $Existing[0].id
